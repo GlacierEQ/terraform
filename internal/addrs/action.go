@@ -1,4 +1,4 @@
-// Copyright (c) HashiCorp, Inc.
+// Copyright IBM Corp. 2014, 2026
 // SPDX-License-Identifier: BUSL-1.1
 
 package addrs
@@ -6,6 +6,9 @@ package addrs
 import (
 	"fmt"
 	"strings"
+
+	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/hclsyntax"
 
 	"github.com/hashicorp/terraform/internal/tfdiags"
 )
@@ -137,6 +140,7 @@ func (a ActionInstance) Absolute(module ModuleInstance) AbsActionInstance {
 
 // AbsAction is an absolute address for an action under a given module path.
 type AbsAction struct {
+	targetable
 	Module ModuleInstance
 	Action Action
 }
@@ -161,12 +165,19 @@ func (a AbsAction) Instance(key InstanceKey) AbsActionInstance {
 	}
 }
 
-// Config returns the unexpanded ConfigAction for this AbsAction.
-func (a AbsAction) Config() ConfigAction {
+// ConfigAction returns the unexpanded ConfigAction for this AbsAction.
+func (a AbsAction) ConfigAction() ConfigAction {
 	return ConfigAction{
 		Module: a.Module.Module(),
 		Action: a.Action,
 	}
+}
+
+// Contains implements Targetable by returning true if the given other
+// address is either equal to the receiver or is an instance of the
+// receiver.
+func (a AbsAction) Contains(other Targetable) bool {
+	return targetContains(a, other)
 }
 
 func (a AbsAction) String() string {
@@ -174,11 +185,6 @@ func (a AbsAction) String() string {
 		return a.Action.String()
 	}
 	return fmt.Sprintf("%s.%s", a.Module.String(), a.Action.String())
-}
-
-// AffectedAbsAction returns the AbsAction.
-func (a AbsAction) AffectedAbsAction() AbsAction {
-	return a
 }
 
 func (a AbsAction) Equal(o AbsAction) bool {
@@ -208,6 +214,7 @@ func (a AbsAction) UniqueKey() UniqueKey {
 // AbsActionInstance is an absolute address for an action instance under a
 // given module path.
 type AbsActionInstance struct {
+	targetable
 	Module ModuleInstance
 	Action ActionInstance
 }
@@ -252,12 +259,13 @@ func (a AbsActionInstance) String() string {
 	return fmt.Sprintf("%s.%s", a.Module.String(), a.Action.String())
 }
 
-// AffectedAbsAction returns the AbsAction for the instance.
-func (a AbsActionInstance) AffectedAbsAction() AbsAction {
-	return AbsAction{
-		Module: a.Module,
-		Action: a.Action.Action,
-	}
+// Contains implements Targetable by returning true if the given other
+// address is equal to the receiver.
+//
+// An instance key of WildcardKey selects every instance, and so behaves the
+// same as the containing AbsAction.
+func (a AbsActionInstance) Contains(other Targetable) bool {
+	return targetContains(a, other)
 }
 
 func (a AbsActionInstance) Equal(o AbsActionInstance) bool {
@@ -284,10 +292,11 @@ func (a AbsActionInstance) UniqueKey() UniqueKey {
 	return absActionInstanceKey(a.String())
 }
 
-func (r absActionInstanceKey) uniqueKeySigil() {}
+func (a absActionInstanceKey) uniqueKeySigil() {}
 
 // ConfigAction is the address for an action within the configuration.
 type ConfigAction struct {
+	targetable
 	Module Module
 	Action Action
 }
@@ -322,6 +331,13 @@ func (a ConfigAction) Equal(o ConfigAction) bool {
 	return a.Module.Equal(o.Module) && a.Action.Equal(o.Action)
 }
 
+// Contains implements Targetable by returning true if the given other
+// address is either equal to the receiver or is an instance of the
+// receiver.
+func (a ConfigAction) Contains(other Targetable) bool {
+	return targetContains(a, other)
+}
+
 func (a ConfigAction) UniqueKey() UniqueKey {
 	return configActionKey(a.String())
 }
@@ -330,21 +346,119 @@ type configActionKey string
 
 func (k configActionKey) uniqueKeySigil() {}
 
-// AbsActionInvocationInstance describes the invocation of an action as part of a plan / apply.
-type AbsActionInvocationInstance struct {
-	TriggeringResource AbsResourceInstance
-	Action             AbsActionInstance
-	TriggerIndex       int
+// ParseAbsActionInstanceStr is a helper wrapper around
+// ParseAbsActionInstance that takes a string and parses it with the HCL
+// native syntax traversal parser before interpreting it.
+//
+// Error diagnostics are returned if either the parsing fails or the analysis
+// of the traversal fails. There is no way for the caller to distinguish the
+// two kinds of diagnostics programmatically. If error diagnostics are returned
+// the returned address may be incomplete.
+//
+// Since this function has no context about the source of the given string,
+// any returned diagnostics will not have meaningful source location
+// information.
+func ParseAbsActionInstanceStr(str string) (AbsActionInstance, tfdiags.Diagnostics) {
+	var diags tfdiags.Diagnostics
 
-	// TriggerBlockSourceRange is the location of the action_trigger block
-	// within the resources lifecyclye block that triggered this action.
-	TriggerBlockSourceRange *tfdiags.SourceRange
+	traversal, parseDiags := hclsyntax.ParseTraversalAbs([]byte(str), "", hcl.Pos{Line: 1, Column: 1})
+	diags = diags.Append(parseDiags)
+	if parseDiags.HasErrors() {
+		return AbsActionInstance{}, diags
+	}
 
-	// ActionReferenceSourceRange is the location of the action reference
-	// in the actions list within the action_trigger block.
-	ActionReferenceSourceRange *tfdiags.SourceRange
+	addr, addrDiags := ParseAbsActionInstance(traversal)
+	diags = diags.Append(addrDiags)
+	return addr, diags
 }
 
-func (a AbsActionInvocationInstance) String() string {
-	return fmt.Sprintf("%s.%d.%s", a.TriggeringResource.String(), a.TriggerIndex, a.Action.String())
+// ParseAbsActionInstance attempts to interpret the given traversal as an
+// absolute action instance address, using the same syntax as expected by
+// ParseTarget.
+//
+// If no error diagnostics are returned, the returned target includes the
+// address that was extracted and the source range it was extracted from.
+//
+// If error diagnostics are returned then the AbsResource value is invalid and
+// must not be used.
+func ParseAbsActionInstance(traversal hcl.Traversal) (AbsActionInstance, tfdiags.Diagnostics) {
+	return parseTargetAction(traversal, knownInstanceKeys)
+}
+
+// ParseAbsAction attempts to interpret the given traversal as an absolute
+// action address, using the same syntax as expected by ParseTargetAction.
+//
+// If no error diagnostics are returned, the returned address includes the
+// action that was extracted.
+//
+// If error diagnostics are returned then the AbsAction value is invalid and
+// must not be used.
+func ParseAbsAction(traversal hcl.Traversal) (AbsAction, tfdiags.Diagnostics) {
+	addr, diags := parseAbsActionTarget(traversal)
+	if diags.HasErrors() {
+		return AbsAction{}, diags
+	}
+
+	switch tt := addr.(type) {
+
+	case AbsAction:
+		return tt, diags
+
+	case AbsActionInstance: // Catch likely user error with specialized message
+		// Assume that the last element of the traversal must be the index,
+		// since that's required for a valid resource instance address.
+		indexStep := traversal[len(traversal)-1]
+		diags = diags.Append(&hcl.Diagnostic{
+			Severity: hcl.DiagError,
+			Summary:  "Invalid address",
+			Detail:   "An action address is required. This instance key identifies a specific action instance, which is not expected here.",
+			Subject:  indexStep.SourceRange().Ptr(),
+		})
+		return AbsAction{}, diags
+
+	case ModuleInstance: // Catch likely user error with specialized message
+		diags = diags.Append(&hcl.Diagnostic{
+			Severity: hcl.DiagError,
+			Summary:  "Invalid address",
+			Detail:   "An action address is required here. The module path must be followed by an action specification.",
+			Subject:  traversal.SourceRange().Ptr(),
+		})
+		return AbsAction{}, diags
+
+	default: // Generic message for other address types
+		diags = diags.Append(&hcl.Diagnostic{
+			Severity: hcl.DiagError,
+			Summary:  "Invalid address",
+			Detail:   "An action address is required here.",
+			Subject:  traversal.SourceRange().Ptr(),
+		})
+		return AbsAction{}, diags
+
+	}
+}
+
+// ParseAbsActionStr is a helper wrapper around ParseAbsAction that takes a
+// string and parses it with the HCL native syntax traversal parser before
+// interpreting it.
+//
+// Error diagnostics are returned if either the parsing fails or the analysis
+// of the traversal fails. There is no way for the caller to distinguish the
+// two kinds of diagnostics programmatically. If error diagnostics are returned
+// the returned address may be incomplete.
+//
+// Since this function has no context about the source of the given string,
+// any returned diagnostics will not have meaningful source location
+// information.
+func ParseAbsActionStr(str string) (AbsAction, tfdiags.Diagnostics) {
+	var diags tfdiags.Diagnostics
+
+	traversal, parseDiags := hclsyntax.ParseTraversalAbs([]byte(str), "", hcl.Pos{Line: 1, Column: 1})
+	diags = diags.Append(parseDiags)
+	if parseDiags.HasErrors() {
+		return AbsAction{}, diags
+	}
+
+	addr, addrDiags := ParseAbsAction(traversal)
+	diags = diags.Append(addrDiags)
+	return addr, diags
 }

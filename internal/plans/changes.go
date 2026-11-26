@@ -1,10 +1,11 @@
-// Copyright (c) HashiCorp, Inc.
+// Copyright IBM Corp. 2014, 2026
 // SPDX-License-Identifier: BUSL-1.1
 
 package plans
 
 import (
 	"fmt"
+	"iter"
 
 	"github.com/zclconf/go-cty/cty"
 
@@ -24,6 +25,10 @@ type Changes struct {
 	Resources []*ResourceInstanceChange
 
 	Queries []*QueryInstance
+
+	// ActionInvocations tracks planned action invocations, which may have
+	// embedded resource instance changes.
+	ActionInvocations ActionInvocationInstances
 
 	// Outputs tracks planned changes output values.
 	//
@@ -94,6 +99,22 @@ func (c *Changes) Encode(schemas *schemarepo.Schemas) (*ChangesSrc, error) {
 		changesSrc.Queries = append(changesSrc.Queries, rcs)
 	}
 
+	for _, ai := range c.ActionInvocations {
+		p, ok := schemas.Providers[ai.ProviderAddr.Provider]
+		if !ok {
+			return changesSrc, fmt.Errorf("Changes.Encode: missing provider %s for %s", ai.ProviderAddr, ai.Addr)
+		}
+		schema, ok := p.Actions[ai.Addr.Action.Action.Type]
+		if !ok {
+			return changesSrc, fmt.Errorf("Changes.Encode: missing schema for %s", ai.Addr.Action.Action.Type)
+		}
+		a, err := ai.Encode(&schema)
+		if err != nil {
+			return changesSrc, fmt.Errorf("Changes.Encode: %w", err)
+		}
+		changesSrc.ActionInvocations = append(changesSrc.ActionInvocations, a)
+	}
+
 	for _, ocs := range c.Outputs {
 		oc, err := ocs.Encode()
 		if err != nil {
@@ -149,16 +170,17 @@ func (c *Changes) QueriesForAbsResource(addr addrs.AbsResource) []*QueryInstance
 // InstancesForConfigResource returns the planned change for the current objects
 // of the resource instances of the given address, if any. Returns nil if no
 // changes are planned.
-func (c *Changes) InstancesForConfigResource(addr addrs.ConfigResource) []*ResourceInstanceChange {
-	var changes []*ResourceInstanceChange
-	for _, rc := range c.Resources {
-		resAddr := rc.Addr.ContainingResource().Config()
-		if resAddr.Equal(addr) && rc.DeposedKey == states.NotDeposed {
-			changes = append(changes, rc)
+func (c *Changes) InstancesForConfigResource(addr addrs.ConfigResource) iter.Seq[*ResourceInstanceChange] {
+	return func(yield func(*ResourceInstanceChange) bool) {
+		for _, rc := range c.Resources {
+			resAddr := rc.Addr.ContainingResource().Config()
+			if resAddr.Equal(addr) && rc.DeposedKey == states.NotDeposed {
+				if !yield(rc) {
+					return
+				}
+			}
 		}
 	}
-
-	return changes
 }
 
 // ResourceInstanceDeposed returns the plan change of a deposed object of
@@ -237,10 +259,35 @@ func (c *Changes) OutputValues(parent addrs.ModuleInstance, module addrs.ModuleC
 // SyncWrapper returns a wrapper object around the receiver that can be used
 // to make certain changes to the receiver in a concurrency-safe way, as long
 // as all callers share the same wrapper object.
+// Once the object is closed, it is no longer writable and any further
+// modifications will panic.
 func (c *Changes) SyncWrapper() *ChangesSync {
 	return &ChangesSync{
 		changes: c,
 	}
+}
+
+// ActionInvocations returns planned action invocations for all module instances
+// that reside in the parent path.  Returns nil if no changes are planned.
+func (c *Changes) ActionInstances(parent addrs.ModuleInstance, module addrs.ModuleCall) []*ActionInvocationInstance {
+	var ret []*ActionInvocationInstance
+
+	for _, a := range c.ActionInvocations {
+		changeMod, changeCall := a.Addr.Module.Call()
+		// this does not reside on our parent instance path
+		if !changeMod.Equal(parent) {
+			continue
+		}
+
+		// this is not the module you're looking for
+		if changeCall.Name != module.Name {
+			continue
+		}
+
+		ret = append(ret, a)
+	}
+
+	return ret
 }
 
 type QueryInstance struct {
@@ -253,7 +300,7 @@ type QueryInstance struct {
 
 type QueryResults struct {
 	Value     cty.Value
-	Generated *genconfig.Resource
+	Generated genconfig.ImportGroup
 }
 
 func (qi *QueryInstance) DeepCopy() *QueryInstance {
@@ -347,7 +394,7 @@ type ResourceInstanceChange struct {
 	Private []byte
 }
 
-// Encode produces a variant of the reciever that has its change values
+// Encode produces a variant of the receiver that has its change values
 // serialized so it can be written to a plan file. Pass the implied type of the
 // corresponding resource type schema for correct operation.
 func (rc *ResourceInstanceChange) Encode(schema providers.Schema) (*ResourceInstanceChangeSrc, error) {
@@ -387,7 +434,7 @@ func (rc *ResourceInstanceChange) Moved() bool {
 }
 
 // Simplify will, where possible, produce a change with a simpler action than
-// the receiever given a flag indicating whether the caller is dealing with
+// the receiver given a flag indicating whether the caller is dealing with
 // a normal apply or a destroy. This flag deals with the fact that Terraform
 // Core uses a specialized graph node type for destroying; only that
 // specialized node should set "destroying" to true.
@@ -408,7 +455,7 @@ func (rc *ResourceInstanceChange) Simplify(destroying bool) *ResourceInstanceCha
 		switch rc.Action {
 		case Delete:
 			// We'll fall out and just return rc verbatim, then.
-		case CreateThenDelete, DeleteThenCreate:
+		case CreateThenDelete, DeleteThenCreate, ForgetThenCreate, CreateThenForget:
 			return &ResourceInstanceChange{
 				Addr:         rc.Addr,
 				DeposedKey:   rc.DeposedKey,
@@ -459,7 +506,7 @@ func (rc *ResourceInstanceChange) Simplify(destroying bool) *ResourceInstanceCha
 					GeneratedConfig: rc.GeneratedConfig,
 				},
 			}
-		case CreateThenDelete, DeleteThenCreate:
+		case CreateThenDelete, DeleteThenCreate, ForgetThenCreate, CreateThenForget:
 			return &ResourceInstanceChange{
 				Addr:         rc.Addr,
 				DeposedKey:   rc.DeposedKey,
@@ -601,7 +648,7 @@ type OutputChange struct {
 	Sensitive bool
 }
 
-// Encode produces a variant of the reciever that has its change values
+// Encode produces a variant of the receiver that has its change values
 // serialized so it can be written to a plan file.
 func (oc *OutputChange) Encode() (*OutputChangeSrc, error) {
 	cs, err := oc.Change.Encode(nil)
@@ -689,7 +736,7 @@ type Change struct {
 	GeneratedConfig string
 }
 
-// Encode produces a variant of the reciever that has its change values
+// Encode produces a variant of the receiver that has its change values
 // serialized so it can be written to a plan file. Pass the type constraint
 // that the values are expected to conform to; to properly decode the values
 // later an identical type constraint must be provided at that time.
@@ -700,6 +747,7 @@ type Change struct {
 func (c *Change) Encode(schema *providers.Schema) (*ChangeSrc, error) {
 	// We can't serialize value marks directly so we'll need to extract the
 	// sensitive marks and store them in a separate field.
+	// We ignore Deprecation marks.
 	//
 	// We don't accept any other marks here. The caller should have dealt
 	// with those somehow and replaced them with unmarked placeholders before
@@ -708,6 +756,10 @@ func (c *Change) Encode(schema *providers.Schema) (*ChangeSrc, error) {
 	unmarkedAfter, marksesAfter := c.After.UnmarkDeepWithPaths()
 	sensitiveAttrsBefore, unsupportedMarksesBefore := marks.PathsWithMark(marksesBefore, marks.Sensitive)
 	sensitiveAttrsAfter, unsupportedMarksesAfter := marks.PathsWithMark(marksesAfter, marks.Sensitive)
+
+	_, unsupportedMarksesBefore = marks.PathsWithMark(unsupportedMarksesBefore, marks.Deprecation)
+	_, unsupportedMarksesAfter = marks.PathsWithMark(unsupportedMarksesAfter, marks.Deprecation)
+
 	if len(unsupportedMarksesBefore) != 0 {
 		return nil, fmt.Errorf(
 			"prior value %s: can't serialize value marked with %#v (this is a bug in Terraform)",

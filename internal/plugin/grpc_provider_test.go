@@ -1,4 +1,4 @@
-// Copyright (c) HashiCorp, Inc.
+// Copyright IBM Corp. 2014, 2026
 // SPDX-License-Identifier: BUSL-1.1
 
 package plugin
@@ -12,22 +12,21 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
-	"github.com/hashicorp/terraform/internal/addrs"
-	"github.com/hashicorp/terraform/internal/configs/configschema"
-	"github.com/hashicorp/terraform/internal/configs/hcl2shim"
-	"github.com/hashicorp/terraform/internal/plans"
-	"github.com/hashicorp/terraform/internal/providers"
-	"github.com/hashicorp/terraform/internal/schemarepo"
-	"github.com/hashicorp/terraform/internal/tfdiags"
 	"github.com/zclconf/go-cty/cty"
-	"github.com/zclconf/go-cty/cty/msgpack"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/hashicorp/terraform/internal/addrs"
+	"github.com/hashicorp/terraform/internal/configs/configschema"
+	"github.com/hashicorp/terraform/internal/configs/hcl2shim"
+	"github.com/hashicorp/terraform/internal/plans"
 	"github.com/hashicorp/terraform/internal/plugin/convert"
 	mockproto "github.com/hashicorp/terraform/internal/plugin/mock_proto"
+	"github.com/hashicorp/terraform/internal/providers"
+	"github.com/hashicorp/terraform/internal/schemarepo"
+	"github.com/hashicorp/terraform/internal/tfdiags"
 	proto "github.com/hashicorp/terraform/internal/tfplugin5"
 )
 
@@ -147,11 +146,28 @@ func providerProtoSchema() *proto.GetProviderSchema_Response {
 							Required: true,
 						},
 					},
+					BlockTypes: []*proto.Schema_NestedBlock{
+						{
+							TypeName: "nested_filter",
+							Nesting:  proto.Schema_NestedBlock_SINGLE,
+							Block: &proto.Schema_Block{
+								Attributes: []*proto.Schema_Attribute{
+									{
+										Name:     "nested_attr",
+										Type:     []byte(`"string"`),
+										Required: false,
+									},
+								},
+							},
+							MinItems: 1,
+							MaxItems: 1,
+						},
+					},
 				},
 			},
 		},
 		ActionSchemas: map[string]*proto.ActionSchema{
-			"unlinked": {
+			"action": {
 				Schema: &proto.Schema{
 					Block: &proto.Schema_Block{
 						Version: 1,
@@ -159,57 +175,6 @@ func providerProtoSchema() *proto.GetProviderSchema_Response {
 							{
 								Name: "attr",
 								Type: []byte(`"string"`),
-							},
-						},
-					},
-				},
-				Type: &proto.ActionSchema_Unlinked_{},
-			},
-
-			"lifecycle": {
-				Schema: &proto.Schema{
-					Block: &proto.Schema_Block{
-						Version: 1,
-						Attributes: []*proto.Schema_Attribute{
-							{
-								Name: "attr",
-								Type: []byte(`"string"`),
-							},
-						},
-					},
-				},
-				Type: &proto.ActionSchema_Lifecycle_{
-					Lifecycle: &proto.ActionSchema_Lifecycle{
-						Executes: proto.ActionSchema_Lifecycle_BEFORE,
-						LinkedResource: &proto.ActionSchema_LinkedResource{
-							TypeName: "resource",
-						},
-					},
-				},
-			},
-
-			"linked": {
-				Schema: &proto.Schema{
-					Block: &proto.Schema_Block{
-						Version: 1,
-						Attributes: []*proto.Schema_Attribute{
-							{
-								Name: "attr",
-								Type: []byte(`"string"`),
-							},
-						},
-					},
-				},
-				Type: &proto.ActionSchema_Linked_{
-					Linked: &proto.ActionSchema_Linked{
-						LinkedResources: []*proto.ActionSchema_LinkedResource{
-							{
-								TypeName:    "resource",
-								Description: "first resource",
-							},
-							{
-								TypeName:    "resource",
-								Description: "second resource",
 							},
 						},
 					},
@@ -518,7 +483,7 @@ func TestGRPCProvider_ValidateListResourceConfig(t *testing.T) {
 		gomock.Any(),
 	).Return(&proto.ValidateListResourceConfig_Response{}, nil)
 
-	cfg := hcl2shim.HCL2ValueFromConfigValue(map[string]interface{}{"config": map[string]interface{}{"filter_attr": "value"}})
+	cfg := hcl2shim.HCL2ValueFromConfigValue(map[string]interface{}{"config": map[string]interface{}{"filter_attr": "value", "nested_filter": map[string]interface{}{"nested_attr": "value"}}})
 	resp := p.ValidateListResourceConfig(providers.ValidateListResourceConfigRequest{
 		TypeName: "list",
 		Config:   cfg,
@@ -530,8 +495,18 @@ func TestGRPCProvider_ValidateListResourceConfig_OptionalCfg(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	client := mockproto.NewMockProviderClient(ctrl)
 	sch := providerProtoSchema()
-	sch.ListResourceSchemas["list"].Block.Attributes[0].Optional = true
-	sch.ListResourceSchemas["list"].Block.Attributes[0].Required = false
+
+	// mock the schema in a way that makes the config attributes optional
+	listSchema := sch.ListResourceSchemas["list"].Block
+	// filter_attr is optional
+	listSchema.Attributes[0].Optional = true
+	listSchema.Attributes[0].Required = false
+
+	// nested_filter is optional
+	listSchema.BlockTypes[0].MinItems = 0
+	listSchema.BlockTypes[0].MaxItems = 0
+
+	sch.ListResourceSchemas["list"].Block = listSchema
 	// we always need a GetSchema method
 	client.EXPECT().GetSchema(
 		gomock.Any(),
@@ -554,10 +529,15 @@ func TestGRPCProvider_ValidateListResourceConfig_OptionalCfg(t *testing.T) {
 		gomock.Any(),
 	).Return(&proto.ValidateListResourceConfig_Response{}, nil)
 
-	cfg := hcl2shim.HCL2ValueFromConfigValue(map[string]interface{}{})
+	converted := convert.ProtoToListSchema(sch.ListResourceSchemas["list"])
+	cfg := hcl2shim.HCL2ValueFromConfigValue(map[string]any{})
+	coercedCfg, err := converted.Body.CoerceValue(cfg)
+	if err != nil {
+		t.Fatalf("failed to coerce config: %v", err)
+	}
 	resp := p.ValidateListResourceConfig(providers.ValidateListResourceConfigRequest{
 		TypeName: "list",
-		Config:   cfg,
+		Config:   coercedCfg,
 	})
 	checkDiags(t, resp.Diagnostics)
 }
@@ -1490,8 +1470,25 @@ func TestGRPCProvider_GetSchema_ListResourceTypes(t *testing.T) {
 									Required: true,
 								},
 							},
+							BlockTypes: map[string]*configschema.NestedBlock{
+								"nested_filter": {
+									Block: configschema.Block{
+										Attributes: map[string]*configschema.Attribute{
+											"nested_attr": {
+												Type:     cty.String,
+												Required: false,
+											},
+										},
+									},
+									Nesting:  configschema.NestingSingle,
+									MinItems: 1,
+									MaxItems: 1,
+								},
+							},
 						},
-						Nesting: configschema.NestingSingle,
+						Nesting:  configschema.NestingSingle,
+						MinItems: 1,
+						MaxItems: 1,
 					},
 				},
 			},
@@ -1537,6 +1534,9 @@ func TestGRPCProvider_Encode(t *testing.T) {
 			Before: cty.NullVal(cty.Object(map[string]cty.Type{
 				"config": cty.Object(map[string]cty.Type{
 					"filter_attr": cty.String,
+					"nested_filter": cty.Object(map[string]cty.Type{
+						"nested_attr": cty.String,
+					}),
 				}),
 				"data": cty.List(cty.Object(map[string]cty.Type{
 					"state": cty.Object(map[string]cty.Type{
@@ -1550,6 +1550,9 @@ func TestGRPCProvider_Encode(t *testing.T) {
 			After: cty.ObjectVal(map[string]cty.Value{
 				"config": cty.ObjectVal(map[string]cty.Value{
 					"filter_attr": cty.StringVal("value"),
+					"nested_filter": cty.ObjectVal(map[string]cty.Value{
+						"nested_attr": cty.StringVal("value"),
+					}),
 				}),
 				"data": cty.ListVal([]cty.Value{
 					cty.ObjectVal(map[string]cty.Value{
@@ -1577,7 +1580,7 @@ func TestGRPCProvider_Encode(t *testing.T) {
 	}
 }
 
-func TestGRPCProvider_planAction_unlinked_valid(t *testing.T) {
+func TestGRPCProvider_planAction_valid(t *testing.T) {
 	client := mockProviderClient(t)
 	p := &GRPCProvider{
 		client: client,
@@ -1589,7 +1592,7 @@ func TestGRPCProvider_planAction_unlinked_valid(t *testing.T) {
 	).Return(&proto.PlanAction_Response{}, nil)
 
 	resp := p.PlanAction(providers.PlanActionRequest{
-		ActionType: "unlinked",
+		ActionType: "action",
 		ProposedActionData: cty.ObjectVal(map[string]cty.Value{
 			"attr": cty.StringVal("foo"),
 		}),
@@ -1598,7 +1601,7 @@ func TestGRPCProvider_planAction_unlinked_valid(t *testing.T) {
 	checkDiags(t, resp.Diagnostics)
 }
 
-func TestGRPCProvider_planAction_unlinked_valid_but_fails(t *testing.T) {
+func TestGRPCProvider_planAction_valid_but_fails(t *testing.T) {
 	client := mockProviderClient(t)
 	p := &GRPCProvider{
 		client: client,
@@ -1618,7 +1621,7 @@ func TestGRPCProvider_planAction_unlinked_valid_but_fails(t *testing.T) {
 	}, nil)
 
 	resp := p.PlanAction(providers.PlanActionRequest{
-		ActionType: "unlinked",
+		ActionType: "action",
 		ProposedActionData: cty.ObjectVal(map[string]cty.Value{
 			"attr": cty.StringVal("foo"),
 		}),
@@ -1627,14 +1630,14 @@ func TestGRPCProvider_planAction_unlinked_valid_but_fails(t *testing.T) {
 	checkDiagsHasError(t, resp.Diagnostics)
 }
 
-func TestGRPCProvider_planAction_unlinked_invalid_config(t *testing.T) {
+func TestGRPCProvider_planAction_invalid_config(t *testing.T) {
 	client := mockProviderClient(t)
 	p := &GRPCProvider{
 		client: client,
 	}
 
 	resp := p.PlanAction(providers.PlanActionRequest{
-		ActionType: "unlinked",
+		ActionType: "action",
 		ProposedActionData: cty.ObjectVal(map[string]cty.Value{
 			"not_the_right_attr": cty.StringVal("foo"),
 		}),
@@ -1643,946 +1646,75 @@ func TestGRPCProvider_planAction_unlinked_invalid_config(t *testing.T) {
 	checkDiagsHasError(t, resp.Diagnostics)
 }
 
-func TestGRPCProvider_planAction_unlinked_extra_linked_resources(t *testing.T) {
+func TestGRPCProvider_planAction_invalid_defer(t *testing.T) {
 	client := mockProviderClient(t)
-	p := &GRPCProvider{
-		client: client,
-	}
-
-	resp := p.PlanAction(providers.PlanActionRequest{
-		ActionType: "unlinked",
-		ProposedActionData: cty.ObjectVal(map[string]cty.Value{
-			"attr": cty.StringVal("foo"),
-		}),
-		LinkedResources: []providers.LinkedResourcePlanData{{
-			PriorState:    cty.NullVal(cty.DynamicPseudoType),
-			PlannedState:  cty.NullVal(cty.DynamicPseudoType),
-			Config:        cty.NullVal(cty.DynamicPseudoType),
-			PriorIdentity: cty.NullVal(cty.DynamicPseudoType),
-		}},
-	})
-
-	checkDiagsHasError(t, resp.Diagnostics)
-}
-
-func TestGRPCProvider_planAction_unlinked_invalid_extra_returned_linked_resources(t *testing.T) {
-	client := mockProviderClient(t)
-	p := &GRPCProvider{
-		client: client,
-	}
-
-	plannedState := cty.ObjectVal(map[string]cty.Value{
-		"foo": cty.StringVal("bar"),
-	})
-	plannedStateMp, _ := msgpack.Marshal(plannedState, plannedState.Type())
 
 	client.EXPECT().PlanAction(
 		gomock.Any(),
 		gomock.Any(),
 	).Return(&proto.PlanAction_Response{
-		LinkedResources: []*proto.PlanAction_Response_LinkedResource{
-			{
-				PlannedState: &proto.DynamicValue{
-					Msgpack: plannedStateMp,
-				},
-			},
+		Deferred: &proto.Deferred{
+			Reason: proto.Deferred_RESOURCE_CONFIG_UNKNOWN,
 		},
 	}, nil)
 
+	p := &GRPCProvider{
+		Addr: addrs.Provider{
+			Type:      "test",
+			Namespace: "hashicorp",
+			Hostname:  "terraform.io",
+		},
+		client: client,
+	}
+
 	resp := p.PlanAction(providers.PlanActionRequest{
-		ActionType: "unlinked",
+		ActionType: "action",
 		ProposedActionData: cty.ObjectVal(map[string]cty.Value{
 			"attr": cty.StringVal("foo"),
 		}),
+		// Deferrals are allowed, so we reach the reason validation, which only
+		// permits PROVIDER_CONFIG_UNKNOWN for actions.
+		ClientCapabilities: providers.ClientCapabilities{
+			DeferralAllowed: true,
+		},
 	})
 
 	checkDiagsHasError(t, resp.Diagnostics)
 }
 
-func TestGRPCProvider_planAction_lifecycle_valid(t *testing.T) {
+func TestGRPCProvider_planAction_defer_not_allowed(t *testing.T) {
 	client := mockProviderClient(t)
-	p := &GRPCProvider{
-		client: client,
-	}
 
 	client.EXPECT().PlanAction(
 		gomock.Any(),
 		gomock.Any(),
 	).Return(&proto.PlanAction_Response{
-		LinkedResources: []*proto.PlanAction_Response_LinkedResource{{
-			PlannedState: &proto.DynamicValue{
-				Msgpack: []byte("\x81\xa4attr\xa3new"),
-			},
-			PlannedIdentity: &proto.ResourceIdentityData{
-				IdentityData: &proto.DynamicValue{
-					Msgpack: []byte("\x81\xa7id_attr\xa2id"),
-				},
-			},
-		}},
+		Deferred: &proto.Deferred{
+			Reason: proto.Deferred_PROVIDER_CONFIG_UNKNOWN,
+		},
 	}, nil)
 
-	resp := p.PlanAction(providers.PlanActionRequest{
-		ActionType: "lifecycle",
-		ProposedActionData: cty.ObjectVal(map[string]cty.Value{
-			"attr": cty.StringVal("foo"),
-		}),
-		LinkedResources: []providers.LinkedResourcePlanData{
-			{
-				PriorState:    cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("old")}),
-				PlannedState:  cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("new")}),
-				Config:        cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("cfg")}),
-				PriorIdentity: cty.ObjectVal(map[string]cty.Value{"id_attr": cty.StringVal("id")}),
-			},
-		},
-	})
-
-	checkDiags(t, resp.Diagnostics)
-}
-
-func TestGRPCProvider_planAction_lifecycle_missing_linked_resource(t *testing.T) {
-	client := mockProviderClient(t)
+	// Use a provider Addr distinct from other tests so the global schema cache
+	// does not satisfy the GetSchema call set up on this test's mock client.
 	p := &GRPCProvider{
+		Addr: addrs.Provider{
+			Type:      "test-defer-not-allowed",
+			Namespace: "hashicorp",
+			Hostname:  "terraform.io",
+		},
 		client: client,
 	}
 
-	// Missing LinkedResources for a lifecycle action should error
+	// The provider signaled a deferral even though the client did not advertise
+	// the deferral capability, which must be reported as an error.
 	resp := p.PlanAction(providers.PlanActionRequest{
-		ActionType: "lifecycle",
+		ActionType: "action",
 		ProposedActionData: cty.ObjectVal(map[string]cty.Value{
 			"attr": cty.StringVal("foo"),
 		}),
 	})
 
 	checkDiagsHasError(t, resp.Diagnostics)
-}
-
-func TestGRPCProvider_planAction_lifecycle_extra_linked_resource(t *testing.T) {
-	client := mockProviderClient(t)
-	p := &GRPCProvider{
-		client: client,
-	}
-
-	// Too many LinkedResources for a lifecycle action should error
-	resp := p.PlanAction(providers.PlanActionRequest{
-		ActionType: "lifecycle",
-		ProposedActionData: cty.ObjectVal(map[string]cty.Value{
-			"attr": cty.StringVal("foo"),
-		}),
-		LinkedResources: []providers.LinkedResourcePlanData{
-			{
-				PriorState:    cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("old")}),
-				PlannedState:  cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("new")}),
-				Config:        cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("cfg")}),
-				PriorIdentity: cty.ObjectVal(map[string]cty.Value{"id_attr": cty.StringVal("id")}),
-			},
-			{
-				PriorState:    cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("old2")}),
-				PlannedState:  cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("new2")}),
-				Config:        cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("cfg2")}),
-				PriorIdentity: cty.ObjectVal(map[string]cty.Value{"id_attr": cty.StringVal("id2")}),
-			},
-		},
-	})
-
-	checkDiagsHasError(t, resp.Diagnostics)
-}
-
-func TestGRPCProvider_planAction_lifecycle_invalid_config(t *testing.T) {
-	client := mockProviderClient(t)
-	p := &GRPCProvider{
-		client: client,
-	}
-
-	// Invalid config for the action schema
-	resp := p.PlanAction(providers.PlanActionRequest{
-		ActionType: "lifecycle",
-		ProposedActionData: cty.ObjectVal(map[string]cty.Value{
-			"not_the_right_attr": cty.StringVal("foo"),
-		}),
-		LinkedResources: []providers.LinkedResourcePlanData{
-			{
-				PriorState:    cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("old")}),
-				PlannedState:  cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("new")}),
-				Config:        cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("cfg")}),
-				PriorIdentity: cty.ObjectVal(map[string]cty.Value{"id_attr": cty.StringVal("id")}),
-			},
-		},
-	})
-
-	checkDiagsHasError(t, resp.Diagnostics)
-}
-
-func TestGRPCProvider_planAction_lifecycle_provider_returns_error(t *testing.T) {
-	client := mockProviderClient(t)
-	p := &GRPCProvider{
-		client: client,
-	}
-
-	client.EXPECT().PlanAction(
-		gomock.Any(),
-		gomock.Any(),
-	).Return(&proto.PlanAction_Response{
-		Diagnostics: []*proto.Diagnostic{
-			{
-				Severity: proto.Diagnostic_ERROR,
-				Summary:  "Provider error",
-				Detail:   "Something went wrong",
-			},
-		},
-	}, nil)
-
-	resp := p.PlanAction(providers.PlanActionRequest{
-		ActionType: "lifecycle",
-		ProposedActionData: cty.ObjectVal(map[string]cty.Value{
-			"attr": cty.StringVal("foo"),
-		}),
-		LinkedResources: []providers.LinkedResourcePlanData{
-			{
-				PriorState:    cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("old")}),
-				PlannedState:  cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("new")}),
-				Config:        cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("cfg")}),
-				PriorIdentity: cty.ObjectVal(map[string]cty.Value{"id_attr": cty.StringVal("id")}),
-			},
-		},
-	})
-
-	checkDiagsHasError(t, resp.Diagnostics)
-}
-
-func TestGRPCProvider_planAction_linked_valid(t *testing.T) {
-	client := mockProviderClient(t)
-	p := &GRPCProvider{
-		client: client,
-	}
-
-	client.EXPECT().PlanAction(
-		gomock.Any(),
-		gomock.Any(),
-	).Return(&proto.PlanAction_Response{
-		LinkedResources: []*proto.PlanAction_Response_LinkedResource{
-			{
-				PlannedState: &proto.DynamicValue{
-					Msgpack: []byte("\x81\xa4attr\xa3new"),
-				},
-				PlannedIdentity: &proto.ResourceIdentityData{
-					IdentityData: &proto.DynamicValue{
-						Msgpack: []byte("\x81\xa7id_attr\xa2id"),
-					},
-				},
-			},
-			{
-				PlannedState: &proto.DynamicValue{
-					Msgpack: []byte("\x81\xa4attr\xa3new2"),
-				},
-				PlannedIdentity: &proto.ResourceIdentityData{
-					IdentityData: &proto.DynamicValue{
-						Msgpack: []byte("\x81\xa7id_attr\xa2id2"),
-					},
-				},
-			},
-		},
-	}, nil)
-
-	resp := p.PlanAction(providers.PlanActionRequest{
-		ActionType: "linked",
-		ProposedActionData: cty.ObjectVal(map[string]cty.Value{
-			"attr": cty.StringVal("foo"),
-		}),
-		LinkedResources: []providers.LinkedResourcePlanData{
-			{
-				PriorState:    cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("old")}),
-				PlannedState:  cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("new")}),
-				Config:        cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("cfg")}),
-				PriorIdentity: cty.ObjectVal(map[string]cty.Value{"id_attr": cty.StringVal("id")}),
-			},
-			{
-				PriorState:    cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("old2")}),
-				PlannedState:  cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("new2")}),
-				Config:        cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("cfg2")}),
-				PriorIdentity: cty.ObjectVal(map[string]cty.Value{"id_attr": cty.StringVal("id2")}),
-			},
-		},
-	})
-
-	checkDiags(t, resp.Diagnostics)
-}
-
-func TestGRPCProvider_planAction_linked_missing_linked_resources(t *testing.T) {
-	client := mockProviderClient(t)
-	p := &GRPCProvider{
-		client: client,
-	}
-
-	// Missing LinkedResources for a linked action should error
-	resp := p.PlanAction(providers.PlanActionRequest{
-		ActionType: "linked",
-		ProposedActionData: cty.ObjectVal(map[string]cty.Value{
-			"attr": cty.StringVal("foo"),
-		}),
-	})
-
-	checkDiagsHasError(t, resp.Diagnostics)
-}
-
-func TestGRPCProvider_planAction_linked_too_few_linked_resources(t *testing.T) {
-	client := mockProviderClient(t)
-	p := &GRPCProvider{
-		client: client,
-	}
-
-	// Only one LinkedResource when two are required
-	resp := p.PlanAction(providers.PlanActionRequest{
-		ActionType: "linked",
-		ProposedActionData: cty.ObjectVal(map[string]cty.Value{
-			"attr": cty.StringVal("foo"),
-		}),
-		LinkedResources: []providers.LinkedResourcePlanData{
-			{
-				PriorState:    cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("old")}),
-				PlannedState:  cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("new")}),
-				Config:        cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("cfg")}),
-				PriorIdentity: cty.ObjectVal(map[string]cty.Value{"id_attr": cty.StringVal("id")}),
-			},
-		},
-	})
-
-	checkDiagsHasError(t, resp.Diagnostics)
-}
-
-func TestGRPCProvider_planAction_linked_too_many_linked_resources(t *testing.T) {
-	client := mockProviderClient(t)
-	p := &GRPCProvider{
-		client: client,
-	}
-
-	// Three LinkedResources when two are required
-	resp := p.PlanAction(providers.PlanActionRequest{
-		ActionType: "linked",
-		ProposedActionData: cty.ObjectVal(map[string]cty.Value{
-			"attr": cty.StringVal("foo"),
-		}),
-		LinkedResources: []providers.LinkedResourcePlanData{
-			{
-				PriorState:    cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("old")}),
-				PlannedState:  cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("new")}),
-				Config:        cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("cfg")}),
-				PriorIdentity: cty.ObjectVal(map[string]cty.Value{"id_attr": cty.StringVal("id")}),
-			},
-			{
-				PriorState:    cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("old2")}),
-				PlannedState:  cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("new2")}),
-				Config:        cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("cfg2")}),
-				PriorIdentity: cty.ObjectVal(map[string]cty.Value{"id_attr": cty.StringVal("id2")}),
-			},
-			{
-				PriorState:    cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("old3")}),
-				PlannedState:  cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("new3")}),
-				Config:        cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("cfg3")}),
-				PriorIdentity: cty.ObjectVal(map[string]cty.Value{"id_attr": cty.StringVal("id3")}),
-			},
-		},
-	})
-
-	checkDiagsHasError(t, resp.Diagnostics)
-}
-
-func TestGRPCProvider_planAction_linked_invalid_config(t *testing.T) {
-	client := mockProviderClient(t)
-	p := &GRPCProvider{
-		client: client,
-	}
-
-	// Invalid config for the action schema
-	resp := p.PlanAction(providers.PlanActionRequest{
-		ActionType: "linked",
-		ProposedActionData: cty.ObjectVal(map[string]cty.Value{
-			"not_the_right_attr": cty.StringVal("foo"),
-		}),
-		LinkedResources: []providers.LinkedResourcePlanData{
-			{
-				PriorState:    cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("old")}),
-				PlannedState:  cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("new")}),
-				Config:        cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("cfg")}),
-				PriorIdentity: cty.ObjectVal(map[string]cty.Value{"id_attr": cty.StringVal("id")}),
-			},
-			{
-				PriorState:    cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("old2")}),
-				PlannedState:  cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("new2")}),
-				Config:        cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("cfg2")}),
-				PriorIdentity: cty.ObjectVal(map[string]cty.Value{"id_attr": cty.StringVal("id2")}),
-			},
-		},
-	})
-
-	checkDiagsHasError(t, resp.Diagnostics)
-}
-
-func TestGRPCProvider_planAction_linked_provider_returns_error(t *testing.T) {
-	client := mockProviderClient(t)
-	p := &GRPCProvider{
-		client: client,
-	}
-
-	client.EXPECT().PlanAction(
-		gomock.Any(),
-		gomock.Any(),
-	).Return(&proto.PlanAction_Response{
-		Diagnostics: []*proto.Diagnostic{
-			{
-				Severity: proto.Diagnostic_ERROR,
-				Summary:  "Provider error",
-				Detail:   "Something went wrong",
-			},
-		},
-	}, nil)
-
-	resp := p.PlanAction(providers.PlanActionRequest{
-		ActionType: "linked",
-		ProposedActionData: cty.ObjectVal(map[string]cty.Value{
-			"attr": cty.StringVal("foo"),
-		}),
-		LinkedResources: []providers.LinkedResourcePlanData{
-			{
-				PriorState:    cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("old")}),
-				PlannedState:  cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("new")}),
-				Config:        cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("cfg")}),
-				PriorIdentity: cty.ObjectVal(map[string]cty.Value{"id_attr": cty.StringVal("id")}),
-			},
-			{
-				PriorState:    cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("old2")}),
-				PlannedState:  cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("new2")}),
-				Config:        cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("cfg2")}),
-				PriorIdentity: cty.ObjectVal(map[string]cty.Value{"id_attr": cty.StringVal("id2")}),
-			},
-		},
-	})
-
-	checkDiagsHasError(t, resp.Diagnostics)
-}
-
-func TestGRPCProvider_invokeAction_unlinked_valid(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	client := mockProviderClient(t)
-	p := &GRPCProvider{
-		client: client,
-	}
-
-	mockInvokeClient := mockproto.NewMockProvider_InvokeActionClient(ctrl)
-	mockInvokeClient.EXPECT().Recv().Return(&proto.InvokeAction_Event{
-		Type: &proto.InvokeAction_Event_Progress_{
-			Progress: &proto.InvokeAction_Event_Progress{
-				Message: "Hello from the action",
-			},
-		},
-	}, nil)
-	mockInvokeClient.EXPECT().Recv().Return(&proto.InvokeAction_Event{
-		Type: &proto.InvokeAction_Event_Completed_{
-			Completed: &proto.InvokeAction_Event_Completed{},
-		},
-	}, nil)
-	mockInvokeClient.EXPECT().Recv().Return(nil, io.EOF)
-
-	client.EXPECT().InvokeAction(
-		gomock.Any(),
-		gomock.Any(),
-	).Return(mockInvokeClient, nil)
-
-	resp := p.InvokeAction(providers.InvokeActionRequest{
-		ActionType: "unlinked",
-		PlannedActionData: cty.ObjectVal(map[string]cty.Value{
-			"attr": cty.StringVal("foo"),
-		}),
-	})
-
-	evts := []providers.InvokeActionEvent{}
-	for e := range resp.Events {
-		evts = append(evts, e)
-	}
-
-	if len(evts) != 2 {
-		t.Fatalf("expected 2 events, got %d", len(evts))
-	}
-
-	checkDiags(t, resp.Diagnostics)
-}
-
-func TestGRPCProvider_invokeAction_unlinked_invalid(t *testing.T) {
-	client := mockProviderClient(t)
-	p := &GRPCProvider{
-		client: client,
-	}
-
-	resp := p.InvokeAction(providers.InvokeActionRequest{
-		ActionType: "unlinked",
-		PlannedActionData: cty.ObjectVal(map[string]cty.Value{
-			"not-defined": cty.StringVal("foo"),
-		}),
-	})
-
-	checkDiagsHasError(t, resp.Diagnostics)
-}
-
-func TestGRPCProvider_invokeAction_lifecycle_valid(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	client := mockProviderClient(t)
-	p := &GRPCProvider{
-		client: client,
-	}
-
-	mockInvokeClient := mockproto.NewMockProvider_InvokeActionClient(ctrl)
-	mockInvokeClient.EXPECT().Recv().Return(&proto.InvokeAction_Event{
-		Type: &proto.InvokeAction_Event_Progress_{
-			Progress: &proto.InvokeAction_Event_Progress{
-				Message: "Lifecycle progress",
-			},
-		},
-	}, nil)
-	mockInvokeClient.EXPECT().Recv().Return(&proto.InvokeAction_Event{
-		Type: &proto.InvokeAction_Event_Completed_{
-			Completed: &proto.InvokeAction_Event_Completed{
-				LinkedResources: []*proto.InvokeAction_Event_Completed_LinkedResource{{
-					NewState: &proto.DynamicValue{
-						Msgpack: []byte("\x81\xa4attr\xa3new"),
-					},
-					NewIdentity: &proto.ResourceIdentityData{
-						IdentityData: &proto.DynamicValue{
-							Msgpack: []byte("\x81\xa7id_attr\xa2id"),
-						},
-					},
-				}},
-			},
-		},
-	}, nil)
-	mockInvokeClient.EXPECT().Recv().Return(nil, io.EOF)
-
-	client.EXPECT().InvokeAction(
-		gomock.Any(),
-		gomock.Any(),
-	).Return(mockInvokeClient, nil)
-
-	resp := p.InvokeAction(providers.InvokeActionRequest{
-		ActionType: "lifecycle",
-		PlannedActionData: cty.ObjectVal(map[string]cty.Value{
-			"attr": cty.StringVal("foo"),
-		}),
-		LinkedResources: []providers.LinkedResourceInvokeData{
-			{
-				PriorState:      cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("old")}),
-				PlannedState:    cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("new")}),
-				Config:          cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("cfg")}),
-				PlannedIdentity: cty.ObjectVal(map[string]cty.Value{"id_attr": cty.StringVal("id")}),
-			},
-		},
-	})
-
-	evts := []providers.InvokeActionEvent{}
-	for e := range resp.Events {
-		evts = append(evts, e)
-	}
-
-	if len(evts) != 2 {
-		t.Fatalf("expected 2 events, got %d", len(evts))
-	}
-
-	checkDiags(t, resp.Diagnostics)
-}
-
-func TestGRPCProvider_invokeAction_lifecycle_invalid_config(t *testing.T) {
-	client := mockProviderClient(t)
-	p := &GRPCProvider{
-		client: client,
-	}
-
-	resp := p.InvokeAction(providers.InvokeActionRequest{
-		ActionType: "lifecycle",
-		PlannedActionData: cty.ObjectVal(map[string]cty.Value{
-			"not-defined": cty.StringVal("foo"),
-		}),
-		LinkedResources: []providers.LinkedResourceInvokeData{
-			{
-				PriorState:      cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("old")}),
-				PlannedState:    cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("new")}),
-				Config:          cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("cfg")}),
-				PlannedIdentity: cty.ObjectVal(map[string]cty.Value{"id_attr": cty.StringVal("id")}),
-			},
-		},
-	})
-
-	checkDiagsHasError(t, resp.Diagnostics)
-}
-
-func TestGRPCProvider_invokeAction_lifecycle_missing_linked_resource(t *testing.T) {
-	client := mockProviderClient(t)
-	p := &GRPCProvider{
-		client: client,
-	}
-
-	// Missing LinkedResources for a lifecycle action should error
-	resp := p.InvokeAction(providers.InvokeActionRequest{
-		ActionType: "lifecycle",
-		PlannedActionData: cty.ObjectVal(map[string]cty.Value{
-			"attr": cty.StringVal("foo"),
-		}),
-	})
-
-	checkDiagsHasError(t, resp.Diagnostics)
-}
-
-func TestGRPCProvider_invokeAction_lifecycle_extra_linked_resource(t *testing.T) {
-	client := mockProviderClient(t)
-	p := &GRPCProvider{
-		client: client,
-	}
-
-	// Too many LinkedResources for a lifecycle action should error
-	resp := p.InvokeAction(providers.InvokeActionRequest{
-		ActionType: "lifecycle",
-		PlannedActionData: cty.ObjectVal(map[string]cty.Value{
-			"attr": cty.StringVal("foo"),
-		}),
-		LinkedResources: []providers.LinkedResourceInvokeData{
-			{
-				PriorState:      cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("old")}),
-				PlannedState:    cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("new")}),
-				Config:          cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("cfg")}),
-				PlannedIdentity: cty.ObjectVal(map[string]cty.Value{"id_attr": cty.StringVal("id")}),
-			},
-			{
-				PriorState:      cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("old2")}),
-				PlannedState:    cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("new2")}),
-				Config:          cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("cfg2")}),
-				PlannedIdentity: cty.ObjectVal(map[string]cty.Value{"id_attr": cty.StringVal("id2")}),
-			},
-		},
-	})
-
-	checkDiagsHasError(t, resp.Diagnostics)
-}
-
-func TestGRPCProvider_invokeAction_lifecycle_provider_returns_error(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	client := mockProviderClient(t)
-	p := &GRPCProvider{
-		client: client,
-	}
-
-	mockInvokeClient := mockproto.NewMockProvider_InvokeActionClient(ctrl)
-	mockInvokeClient.EXPECT().Recv().Return(&proto.InvokeAction_Event{
-		Type: &proto.InvokeAction_Event_Completed_{
-			Completed: &proto.InvokeAction_Event_Completed{
-				Diagnostics: []*proto.Diagnostic{
-					{
-						Severity: proto.Diagnostic_ERROR,
-						Summary:  "Provider error",
-						Detail:   "Something went wrong",
-					},
-				},
-			},
-		},
-	}, nil)
-
-	mockInvokeClient.EXPECT().Recv().Return(nil, io.EOF)
-
-	client.EXPECT().InvokeAction(
-		gomock.Any(),
-		gomock.Any(),
-	).Return(mockInvokeClient, nil)
-
-	resp := p.InvokeAction(providers.InvokeActionRequest{
-		ActionType: "lifecycle",
-		PlannedActionData: cty.ObjectVal(map[string]cty.Value{
-			"attr": cty.StringVal("foo"),
-		}),
-		LinkedResources: []providers.LinkedResourceInvokeData{
-			{
-				PriorState:      cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("old")}),
-				PlannedState:    cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("new")}),
-				Config:          cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("cfg")}),
-				PlannedIdentity: cty.ObjectVal(map[string]cty.Value{"id_attr": cty.StringVal("id")}),
-			},
-		},
-	})
-
-	// The resp.Diagnostics only fail if the call could not be made
-	checkDiags(t, resp.Diagnostics)
-
-	evts := []providers.InvokeActionEvent{}
-	for e := range resp.Events {
-		evts = append(evts, e)
-	}
-
-	if len(evts) != 1 {
-		t.Fatalf("expected 1 event, got %d", len(evts))
-	}
-
-	evt, ok := evts[0].(providers.InvokeActionEvent_Completed)
-	if !ok {
-		t.Fatalf("expected completed event, got %T", evts[0])
-	}
-
-	checkDiagsHasError(t, evt.Diagnostics)
-}
-
-func TestGRPCProvider_invokeAction_linked_valid(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	client := mockProviderClient(t)
-	p := &GRPCProvider{
-		client: client,
-	}
-
-	mockInvokeClient := mockproto.NewMockProvider_InvokeActionClient(ctrl)
-	mockInvokeClient.EXPECT().Recv().Return(&proto.InvokeAction_Event{
-		Type: &proto.InvokeAction_Event_Progress_{
-			Progress: &proto.InvokeAction_Event_Progress{
-				Message: "Linked progress",
-			},
-		},
-	}, nil)
-	mockInvokeClient.EXPECT().Recv().Return(&proto.InvokeAction_Event{
-		Type: &proto.InvokeAction_Event_Completed_{
-			Completed: &proto.InvokeAction_Event_Completed{
-				LinkedResources: []*proto.InvokeAction_Event_Completed_LinkedResource{
-					{
-						NewState: &proto.DynamicValue{
-							Msgpack: []byte("\x81\xa4attr\xa3new"),
-						},
-						NewIdentity: &proto.ResourceIdentityData{
-							IdentityData: &proto.DynamicValue{
-								Msgpack: []byte("\x81\xa7id_attr\xa2id"),
-							},
-						},
-					},
-					{
-						NewState: &proto.DynamicValue{
-							Msgpack: []byte("\x81\xa4attr\xa4new2"),
-						},
-						NewIdentity: &proto.ResourceIdentityData{
-							IdentityData: &proto.DynamicValue{
-								Msgpack: []byte("\x81\xa7id_attr\xa3id2"),
-							},
-						},
-					},
-				},
-			},
-		},
-	}, nil)
-	mockInvokeClient.EXPECT().Recv().Return(nil, io.EOF)
-
-	client.EXPECT().InvokeAction(
-		gomock.Any(),
-		gomock.Any(),
-	).Return(mockInvokeClient, nil)
-
-	resp := p.InvokeAction(providers.InvokeActionRequest{
-		ActionType: "linked",
-		PlannedActionData: cty.ObjectVal(map[string]cty.Value{
-			"attr": cty.StringVal("foo"),
-		}),
-		LinkedResources: []providers.LinkedResourceInvokeData{
-			{
-				PriorState:      cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("old")}),
-				PlannedState:    cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("new")}),
-				Config:          cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("cfg")}),
-				PlannedIdentity: cty.ObjectVal(map[string]cty.Value{"id_attr": cty.StringVal("id")}),
-			},
-			{
-				PriorState:      cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("old2")}),
-				PlannedState:    cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("new2")}),
-				Config:          cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("cfg2")}),
-				PlannedIdentity: cty.ObjectVal(map[string]cty.Value{"id_attr": cty.StringVal("id2")}),
-			},
-		},
-	})
-
-	evts := []providers.InvokeActionEvent{}
-	for e := range resp.Events {
-		evts = append(evts, e)
-	}
-
-	if len(evts) != 2 {
-		t.Fatalf("expected 2 events, got %d", len(evts))
-	}
-
-	checkDiags(t, resp.Diagnostics)
-}
-
-func TestGRPCProvider_invokeAction_linked_invalid_config(t *testing.T) {
-	client := mockProviderClient(t)
-	p := &GRPCProvider{
-		client: client,
-	}
-
-	resp := p.InvokeAction(providers.InvokeActionRequest{
-		ActionType: "linked",
-		PlannedActionData: cty.ObjectVal(map[string]cty.Value{
-			"not-defined": cty.StringVal("foo"),
-		}),
-		LinkedResources: []providers.LinkedResourceInvokeData{
-			{
-				PriorState:      cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("old")}),
-				PlannedState:    cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("new")}),
-				Config:          cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("cfg")}),
-				PlannedIdentity: cty.ObjectVal(map[string]cty.Value{"id_attr": cty.StringVal("id")}),
-			},
-			{
-				PriorState:      cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("old2")}),
-				PlannedState:    cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("new2")}),
-				Config:          cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("cfg2")}),
-				PlannedIdentity: cty.ObjectVal(map[string]cty.Value{"id_attr": cty.StringVal("id2")}),
-			},
-		},
-	})
-
-	checkDiagsHasError(t, resp.Diagnostics)
-}
-
-func TestGRPCProvider_invokeAction_linked_missing_linked_resources(t *testing.T) {
-	client := mockProviderClient(t)
-	p := &GRPCProvider{
-		client: client,
-	}
-
-	// Missing LinkedResources for a linked action should error
-	resp := p.InvokeAction(providers.InvokeActionRequest{
-		ActionType: "linked",
-		PlannedActionData: cty.ObjectVal(map[string]cty.Value{
-			"attr": cty.StringVal("foo"),
-		}),
-	})
-
-	checkDiagsHasError(t, resp.Diagnostics)
-}
-
-func TestGRPCProvider_invokeAction_linked_too_few_linked_resources(t *testing.T) {
-	client := mockProviderClient(t)
-	p := &GRPCProvider{
-		client: client,
-	}
-
-	// Only one LinkedResource when two are required
-	resp := p.InvokeAction(providers.InvokeActionRequest{
-		ActionType: "linked",
-		PlannedActionData: cty.ObjectVal(map[string]cty.Value{
-			"attr": cty.StringVal("foo"),
-		}),
-		LinkedResources: []providers.LinkedResourceInvokeData{
-			{
-				PriorState:      cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("old")}),
-				PlannedState:    cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("new")}),
-				Config:          cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("cfg")}),
-				PlannedIdentity: cty.ObjectVal(map[string]cty.Value{"id_attr": cty.StringVal("id")}),
-			},
-		},
-	})
-
-	checkDiagsHasError(t, resp.Diagnostics)
-}
-
-func TestGRPCProvider_invokeAction_linked_too_many_linked_resources(t *testing.T) {
-	client := mockProviderClient(t)
-	p := &GRPCProvider{
-		client: client,
-	}
-
-	// Three LinkedResources when two are required
-	resp := p.InvokeAction(providers.InvokeActionRequest{
-		ActionType: "linked",
-		PlannedActionData: cty.ObjectVal(map[string]cty.Value{
-			"attr": cty.StringVal("foo"),
-		}),
-		LinkedResources: []providers.LinkedResourceInvokeData{
-			{
-				PriorState:      cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("old")}),
-				PlannedState:    cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("new")}),
-				Config:          cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("cfg")}),
-				PlannedIdentity: cty.ObjectVal(map[string]cty.Value{"id_attr": cty.StringVal("id")}),
-			},
-			{
-				PriorState:      cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("old2")}),
-				PlannedState:    cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("new2")}),
-				Config:          cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("cfg2")}),
-				PlannedIdentity: cty.ObjectVal(map[string]cty.Value{"id_attr": cty.StringVal("id2")}),
-			},
-			{
-				PriorState:      cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("old3")}),
-				PlannedState:    cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("new3")}),
-				Config:          cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("cfg3")}),
-				PlannedIdentity: cty.ObjectVal(map[string]cty.Value{"id_attr": cty.StringVal("id3")}),
-			},
-		},
-	})
-
-	checkDiagsHasError(t, resp.Diagnostics)
-}
-
-func TestGRPCProvider_invokeAction_linked_provider_returns_error(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	client := mockProviderClient(t)
-	p := &GRPCProvider{
-		client: client,
-	}
-
-	mockInvokeClient := mockproto.NewMockProvider_InvokeActionClient(ctrl)
-	mockInvokeClient.EXPECT().Recv().Return(&proto.InvokeAction_Event{
-		Type: &proto.InvokeAction_Event_Completed_{
-			Completed: &proto.InvokeAction_Event_Completed{
-				Diagnostics: []*proto.Diagnostic{
-					{
-						Severity: proto.Diagnostic_ERROR,
-						Summary:  "Provider error",
-						Detail:   "Something went wrong",
-					},
-				},
-			},
-		},
-	}, nil)
-
-	mockInvokeClient.EXPECT().Recv().Return(nil, io.EOF)
-
-	client.EXPECT().InvokeAction(
-		gomock.Any(),
-		gomock.Any(),
-	).Return(mockInvokeClient, nil)
-
-	resp := p.InvokeAction(providers.InvokeActionRequest{
-		ActionType: "linked",
-		PlannedActionData: cty.ObjectVal(map[string]cty.Value{
-			"attr": cty.StringVal("foo"),
-		}),
-		LinkedResources: []providers.LinkedResourceInvokeData{
-			{
-				PriorState:      cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("old")}),
-				PlannedState:    cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("new")}),
-				Config:          cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("cfg")}),
-				PlannedIdentity: cty.ObjectVal(map[string]cty.Value{"id_attr": cty.StringVal("id")}),
-			},
-			{
-				PriorState:      cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("old2")}),
-				PlannedState:    cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("new2")}),
-				Config:          cty.ObjectVal(map[string]cty.Value{"attr": cty.StringVal("cfg2")}),
-				PlannedIdentity: cty.ObjectVal(map[string]cty.Value{"id_attr": cty.StringVal("id2")}),
-			},
-		},
-	})
-
-	// The resp.Diagnostics only fail if the call could not be made
-	checkDiags(t, resp.Diagnostics)
-
-	evts := []providers.InvokeActionEvent{}
-	for e := range resp.Events {
-		evts = append(evts, e)
-	}
-
-	if len(evts) != 1 {
-		t.Fatalf("expected 1 event, got %d", len(evts))
-	}
-
-	evt, ok := evts[0].(providers.InvokeActionEvent_Completed)
-	if !ok {
-		t.Fatalf("expected completed event, got %T", evts[0])
-	}
-
-	checkDiagsHasError(t, evt.Diagnostics)
 }
 
 // Mock implementation of the ListResource stream client
@@ -2643,6 +1775,9 @@ func TestGRPCProvider_ListResource(t *testing.T) {
 	configVal := cty.ObjectVal(map[string]cty.Value{
 		"config": cty.ObjectVal(map[string]cty.Value{
 			"filter_attr": cty.StringVal("filter-value"),
+			"nested_filter": cty.ObjectVal(map[string]cty.Value{
+				"nested_attr": cty.StringVal("value"),
+			}),
 		}),
 	})
 	request := providers.ListResourceRequest{
@@ -2725,6 +1860,9 @@ func TestGRPCProvider_ListResource_Error(t *testing.T) {
 	configVal := cty.ObjectVal(map[string]cty.Value{
 		"config": cty.ObjectVal(map[string]cty.Value{
 			"filter_attr": cty.StringVal("filter-value"),
+			"nested_filter": cty.ObjectVal(map[string]cty.Value{
+				"nested_attr": cty.StringVal("value"),
+			}),
 		}),
 	})
 	request := providers.ListResourceRequest{
@@ -2737,42 +1875,12 @@ func TestGRPCProvider_ListResource_Error(t *testing.T) {
 }
 
 func TestGRPCProvider_ListResource_Diagnostics(t *testing.T) {
-	client := mockProviderClient(t)
-	p := &GRPCProvider{
-		client: client,
-		ctx:    context.Background(),
-	}
-
-	// Create a mock stream client that will return a resource event with diagnostics
-	mockStream := &mockListResourceStreamClient{
-		events: []*proto.ListResource_Event{
-			{
-				DisplayName: "Test Resource With Warning",
-				Identity: &proto.ResourceIdentityData{
-					IdentityData: &proto.DynamicValue{
-						Msgpack: []byte("\x81\xa7id_attr\xa4id-1"),
-					},
-				},
-				Diagnostic: []*proto.Diagnostic{
-					{
-						Severity: proto.Diagnostic_WARNING,
-						Summary:  "Test warning",
-						Detail:   "This is a test warning",
-					},
-				},
-			},
-		},
-	}
-
-	client.EXPECT().ListResource(
-		gomock.Any(),
-		gomock.Any(),
-	).Return(mockStream, nil)
-
-	// Create the request
 	configVal := cty.ObjectVal(map[string]cty.Value{
 		"config": cty.ObjectVal(map[string]cty.Value{
 			"filter_attr": cty.StringVal("filter-value"),
+			"nested_filter": cty.ObjectVal(map[string]cty.Value{
+				"nested_attr": cty.StringVal("value"),
+			}),
 		}),
 	})
 	request := providers.ListResourceRequest{
@@ -2781,16 +1889,212 @@ func TestGRPCProvider_ListResource_Diagnostics(t *testing.T) {
 		Limit:    100,
 	}
 
-	resp := p.ListResource(request)
-	checkDiags(t, resp.Diagnostics)
-
-	data := resp.Result.AsValueMap()
-	if _, ok := data["data"]; !ok {
-		t.Fatal("Expected 'data' key in result")
+	testCases := []struct {
+		name          string
+		events        []*proto.ListResource_Event
+		expectedCount int
+		expectedDiags int
+		expectedWarns int // subset of expectedDiags
+	}{
+		{
+			"no events",
+			[]*proto.ListResource_Event{},
+			0,
+			0,
+			0,
+		},
+		{
+			"single event no diagnostics",
+			[]*proto.ListResource_Event{
+				{
+					DisplayName: "Test Resource",
+					Identity: &proto.ResourceIdentityData{
+						IdentityData: &proto.DynamicValue{
+							Msgpack: []byte("\x81\xa7id_attr\xa4id-1"),
+						},
+					},
+				},
+			},
+			1,
+			0,
+			0,
+		},
+		{
+			"event with warning",
+			[]*proto.ListResource_Event{
+				{
+					DisplayName: "Test Resource",
+					Identity: &proto.ResourceIdentityData{
+						IdentityData: &proto.DynamicValue{
+							Msgpack: []byte("\x81\xa7id_attr\xa4id-1"),
+						},
+					},
+					Diagnostic: []*proto.Diagnostic{
+						{
+							Severity: proto.Diagnostic_WARNING,
+							Summary:  "Test warning",
+							Detail:   "Warning detail",
+						},
+					},
+				},
+			},
+			1,
+			1,
+			1,
+		},
+		{
+			"only a warning",
+			[]*proto.ListResource_Event{
+				{
+					Diagnostic: []*proto.Diagnostic{
+						{
+							Severity: proto.Diagnostic_WARNING,
+							Summary:  "Test warning",
+							Detail:   "Warning detail",
+						},
+					},
+				},
+			},
+			0,
+			1,
+			1,
+		},
+		{
+			"only an error",
+			[]*proto.ListResource_Event{
+				{
+					Diagnostic: []*proto.Diagnostic{
+						{
+							Severity: proto.Diagnostic_ERROR,
+							Summary:  "Test error",
+							Detail:   "Error detail",
+						},
+					},
+				},
+			},
+			0,
+			1,
+			0,
+		},
+		{
+			"event with error",
+			[]*proto.ListResource_Event{
+				{
+					DisplayName: "Test Resource",
+					Identity: &proto.ResourceIdentityData{
+						IdentityData: &proto.DynamicValue{
+							Msgpack: []byte("\x81\xa7id_attr\xa4id-1"),
+						},
+					},
+					Diagnostic: []*proto.Diagnostic{
+						{
+							Severity: proto.Diagnostic_ERROR,
+							Summary:  "Test error",
+							Detail:   "Error detail",
+						},
+					},
+				},
+			},
+			0,
+			1,
+			0,
+		},
+		{
+			"multiple events mixed diagnostics",
+			[]*proto.ListResource_Event{
+				{
+					DisplayName: "Resource 1",
+					Identity: &proto.ResourceIdentityData{
+						IdentityData: &proto.DynamicValue{
+							Msgpack: []byte("\x81\xa7id_attr\xa4id-1"),
+						},
+					},
+					Diagnostic: []*proto.Diagnostic{
+						{
+							Severity: proto.Diagnostic_WARNING,
+							Summary:  "Warning 1",
+							Detail:   "Warning detail 1",
+						},
+					},
+				},
+				{
+					DisplayName: "Resource 2",
+					Identity: &proto.ResourceIdentityData{
+						IdentityData: &proto.DynamicValue{
+							Msgpack: []byte("\x81\xa7id_attr\xa4id-2"),
+						},
+					},
+				},
+				{
+					DisplayName: "Resource 3",
+					Identity: &proto.ResourceIdentityData{
+						IdentityData: &proto.DynamicValue{
+							Msgpack: []byte("\x81\xa7id_attr\xa4id-3"),
+						},
+					},
+					Diagnostic: []*proto.Diagnostic{
+						{
+							Severity: proto.Diagnostic_ERROR,
+							Summary:  "Error 1",
+							Detail:   "Error detail 1",
+						},
+						{
+							Severity: proto.Diagnostic_WARNING,
+							Summary:  "Warning 2",
+							Detail:   "Warning detail 2",
+						},
+					},
+				},
+				{ // This event will never be reached
+					DisplayName: "Resource 4",
+					Identity: &proto.ResourceIdentityData{
+						IdentityData: &proto.DynamicValue{
+							Msgpack: []byte("\x81\xa7id_attr\xa4id-4"),
+						},
+					},
+				},
+			},
+			2,
+			3,
+			2,
+		},
 	}
 
-	if !resp.Diagnostics.HasWarnings() {
-		t.Fatal("Expected warning diagnostics, but got none")
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := mockProviderClient(t)
+			p := &GRPCProvider{
+				client: client,
+				ctx:    context.Background(),
+			}
+
+			mockStream := &mockListResourceStreamClient{
+				events: tc.events,
+			}
+
+			client.EXPECT().ListResource(
+				gomock.Any(),
+				gomock.Any(),
+			).Return(mockStream, nil)
+
+			resp := p.ListResource(request)
+
+			result := resp.Result.AsValueMap()
+			nResults := result["data"].LengthInt()
+			if nResults != tc.expectedCount {
+				t.Fatalf("Expected %d results, got %d", tc.expectedCount, nResults)
+			}
+
+			nDiagnostics := len(resp.Diagnostics)
+			if nDiagnostics != tc.expectedDiags {
+				t.Fatalf("Expected %d diagnostics, got %d", tc.expectedDiags, nDiagnostics)
+			}
+
+			nWarnings := len(resp.Diagnostics.Warnings())
+			if nWarnings != tc.expectedWarns {
+				t.Fatalf("Expected %d warnings, got %d", tc.expectedWarns, nWarnings)
+			}
+		})
 	}
 }
 
@@ -2840,6 +2144,9 @@ func TestGRPCProvider_ListResource_Limit(t *testing.T) {
 	configVal := cty.ObjectVal(map[string]cty.Value{
 		"config": cty.ObjectVal(map[string]cty.Value{
 			"filter_attr": cty.StringVal("filter-value"),
+			"nested_filter": cty.ObjectVal(map[string]cty.Value{
+				"nested_attr": cty.StringVal("value"),
+			}),
 		}),
 	})
 	request := providers.ListResourceRequest{
@@ -2865,4 +2172,37 @@ func TestGRPCProvider_ListResource_Limit(t *testing.T) {
 	if len(results) != 2 {
 		t.Fatalf("Expected 2 events, got %d", len(results))
 	}
+}
+
+func TestGRPCProvider_GenerateResourceConfig(t *testing.T) {
+	client := mockProviderClient(t)
+	p := &GRPCProvider{
+		client: client,
+	}
+	client.EXPECT().GenerateResourceConfig(
+		gomock.Any(),
+		gomock.Cond[any](func(x any) bool {
+			req := x.(*proto.GenerateResourceConfig_Request)
+			if req.TypeName != "resource" {
+				return false
+			}
+			if req.State == nil {
+				t.Log("GenerateResourceConfig state is nil")
+				return false
+			}
+			return true
+		}),
+	).Return(&proto.GenerateResourceConfig_Response{
+		Config: &proto.DynamicValue{
+			Msgpack: []byte("\x81\xa4attr\xa3bar"),
+		},
+	}, nil)
+	resp := p.GenerateResourceConfig(providers.GenerateResourceConfigRequest{
+		TypeName: "resource",
+		State: cty.ObjectVal(map[string]cty.Value{
+			"computed": cty.StringVal("computed"),
+			"attr":     cty.StringVal("foo"),
+		}),
+	})
+	checkDiags(t, resp.Diagnostics)
 }

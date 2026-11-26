@@ -1,4 +1,4 @@
-// Copyright (c) HashiCorp, Inc.
+// Copyright IBM Corp. 2014, 2026
 // SPDX-License-Identifier: BUSL-1.1
 
 package genconfig
@@ -8,6 +8,10 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/hcldec"
+	"github.com/hashicorp/hcl/v2/hclsyntax"
+	"github.com/hashicorp/hcl/v2/hclwrite"
 	"github.com/zclconf/go-cty/cty"
 
 	"github.com/hashicorp/terraform/internal/addrs"
@@ -362,6 +366,10 @@ resource "tfcoremock_simple_resource" "empty" {
 						Block: configschema.Block{
 							Attributes: map[string]*configschema.Attribute{
 								"nested_id": {
+									Type:     cty.String,
+									Optional: true,
+								},
+								"deprecated": {
 									Type:     cty.String,
 									Optional: true,
 								},
@@ -825,7 +833,11 @@ resource "tfcoremock_sensitive_values" "values" {
 			if err != nil {
 				t.Fatalf("schema failed InternalValidate: %s", err)
 			}
-			contents, diags := GenerateResourceContents(tc.addr, tc.schema, tc.provider, tc.value)
+
+			val, _ := tc.value.UnmarkDeep()
+			config := ExtractLegacyConfigFromState(tc.schema, val)
+
+			contents, diags := GenerateResourceContents(tc.addr, tc.schema, tc.provider, config, false)
 			if len(diags) > 0 {
 				t.Errorf("expected no diagnostics but found %s", diags)
 			}
@@ -834,6 +846,81 @@ resource "tfcoremock_sensitive_values" "values" {
 			want := strings.TrimSpace(tc.expected)
 			if diff := cmp.Diff(got, want); len(diff) > 0 {
 				t.Errorf("got:\n%s\nwant:\n%s\ndiff:\n%s", got, want, diff)
+			}
+		})
+	}
+}
+
+func TestGenerateResourceContentsNestedMapKeysRoundTrip(t *testing.T) {
+	schema := &configschema.Block{
+		Attributes: map[string]*configschema.Attribute{
+			"map": {
+				NestedType: &configschema.Object{
+					Attributes: map[string]*configschema.Attribute{
+						"value": {
+							Type:     cty.String,
+							Required: true,
+						},
+					},
+					Nesting: configschema.NestingMap,
+				},
+				Required: true,
+			},
+		},
+	}
+	if err := schema.InternalValidate(); err != nil {
+		t.Fatalf("schema failed InternalValidate: %s", err)
+	}
+
+	tests := map[string]string{
+		"template interpolation": `${1 + 1}`,
+		"template directive":     `%{if true}changed%{endif}`,
+		"quote":                  `quote"key`,
+		"backslash":              `backslash\key`,
+		"newline":                "line\nbreak",
+	}
+	for name, key := range tests {
+		t.Run(name, func(t *testing.T) {
+			want := cty.ObjectVal(map[string]cty.Value{
+				"map": cty.MapVal(map[string]cty.Value{
+					key: cty.ObjectVal(map[string]cty.Value{
+						"value": cty.StringVal("test"),
+					}),
+				}),
+			})
+
+			generated, diags := GenerateResourceContents(
+				addrs.AbsResourceInstance{
+					Module: addrs.RootModuleInstance,
+					Resource: addrs.ResourceInstance{
+						Resource: addrs.Resource{
+							Mode: addrs.ManagedResourceMode,
+							Type: "testing_resource",
+							Name: "resource",
+						},
+						Key: addrs.NoKey,
+					},
+				},
+				schema,
+				addrs.LocalProviderConfig{LocalName: "testing"},
+				want,
+				false,
+			)
+			if diags.HasErrors() {
+				t.Fatalf("unexpected generation diagnostics: %s", diags.Err())
+			}
+
+			file, parseDiags := hclsyntax.ParseConfig(generated.Body, "generated.tf", hcl.InitialPos)
+			if parseDiags.HasErrors() {
+				t.Fatalf("generated configuration did not parse:\n%s\n%s", generated.Body, parseDiags.Error())
+			}
+
+			got, decodeDiags := hcldec.Decode(file.Body, schema.DecoderSpec(), nil)
+			if decodeDiags.HasErrors() {
+				t.Fatalf("generated configuration did not evaluate:\n%s\n%s", generated.Body, decodeDiags.Error())
+			}
+			if !got.RawEquals(want) {
+				t.Errorf("generated configuration did not round-trip\ngot:  %#v\nwant: %#v\nHCL:\n%s", got, want, generated.Body)
 			}
 		})
 	}
@@ -953,8 +1040,29 @@ func TestGenerateResourceAndIDContents(t *testing.T) {
 		LocalName: "aws",
 	}
 
+	// the handling of the list value was moved to the caller, so break it back down in the same way here
+	var listElements []ResourceListElement
+
+	iter := value.ElementIterator()
+	for iter.Next() {
+		_, val := iter.Element()
+		// we still need to generate the resource block even if the state is not given,
+		// so that the import block can reference it.
+		stateVal := cty.NilVal
+		if val.Type().HasAttribute("state") {
+			stateVal = val.GetAttr("state")
+		}
+
+		stateVal, _ = stateVal.UnmarkDeep()
+		config := ExtractLegacyConfigFromState(schema, stateVal)
+
+		idVal := val.GetAttr("identity")
+
+		listElements = append(listElements, ResourceListElement{Config: config, Identity: idVal})
+	}
+
 	// Generate content
-	content, diags := GenerateListResourceContents(instAddr1, schema, idSchema, pc, value)
+	content, diags := GenerateListResourceContents(instAddr1, schema, idSchema, pc, listElements)
 	// Check for diagnostics
 	if diags.HasErrors() {
 		t.Fatalf("unexpected diagnostics: %s", diags.Err())
@@ -962,7 +1070,8 @@ func TestGenerateResourceAndIDContents(t *testing.T) {
 
 	// Check the generated content
 	expectedContent := `resource "aws_instance" "example_0" {
-  name = "instance-1"
+  provider = aws
+  name     = "instance-1"
   tags = {
     Environment = "Dev"
     Owner       = "Team1"
@@ -972,6 +1081,7 @@ func TestGenerateResourceAndIDContents(t *testing.T) {
     subnet_id  = "subnet-123"
   }
 }
+
 import {
   to       = aws_instance.example_0
   provider = aws
@@ -981,7 +1091,8 @@ import {
 }
 
 resource "aws_instance" "example_1" {
-  name = "instance-2"
+  provider = aws
+  name     = "instance-2"
   tags = {
     Environment = "Prod"
     Owner       = "Team2"
@@ -991,6 +1102,7 @@ resource "aws_instance" "example_1" {
     subnet_id  = "subnet-456"
   }
 }
+
 import {
   to       = aws_instance.example_1
   provider = aws
@@ -998,6 +1110,7 @@ import {
     id = "i-123456"
   }
 }
+
 `
 	// Normalize both strings by removing extra whitespace for comparison
 	normalizeString := func(s string) string {
@@ -1012,13 +1125,133 @@ import {
 	normalizedExpected := normalizeString(expectedContent)
 
 	var merged string
-	res := content.Results
-	for _, addr := range res {
-		merged += addr.String()
+
+	for _, imp := range content.Imports {
+		merged += imp.Resource.String()
 	}
 	normalizedActual := normalizeString(content.String())
 
 	if diff := cmp.Diff(normalizedExpected, normalizedActual); diff != "" {
 		t.Errorf("Generated content doesn't match expected. want:\n%s\ngot:\n%s\ndiff:\n%s", normalizedExpected, normalizedActual, diff)
+	}
+}
+
+func TestGenerateResourceContentsString(t *testing.T) {
+	addr := addrs.Resource{Mode: addrs.ManagedResourceMode, Type: "test_resource", Name: "example"}.
+		Instance(addrs.NoKey).Absolute(addrs.RootModuleInstance)
+	stringSchema := &configschema.Block{Attributes: map[string]*configschema.Attribute{
+		"value": {Type: cty.String, Optional: true},
+	}}
+
+	tcs := map[string]struct {
+		schema        *configschema.Block
+		value         cty.Value
+		forceProvider bool
+		want          string
+	}{
+		"empty": {
+			schema: &configschema.Block{},
+			value:  cty.EmptyObjectVal,
+			want:   "resource \"test_resource\" \"example\" {\n}",
+		},
+		"provider and alignment": {
+			schema: &configschema.Block{Attributes: map[string]*configschema.Attribute{
+				"a":         {Type: cty.Number, Optional: true},
+				"long_name": {Type: cty.Number, Optional: true},
+			}},
+			value: cty.ObjectVal(map[string]cty.Value{
+				"a":         cty.NumberIntVal(1),
+				"long_name": cty.NumberIntVal(2),
+			}),
+			forceProvider: true,
+			want:          "resource \"test_resource\" \"example\" {\n  provider  = test\n  a         = 1\n  long_name = 2\n}",
+		},
+		"sensitive": {
+			schema: &configschema.Block{Attributes: map[string]*configschema.Attribute{
+				"secret": {Type: cty.String, Optional: true, Sensitive: true},
+				"value":  {Type: cty.String, Optional: true},
+			}},
+			value: cty.ObjectVal(map[string]cty.Value{
+				"secret": cty.StringVal("hidden"),
+				"value":  cty.StringVal("visible"),
+			}),
+			want: "resource \"test_resource\" \"example\" {\n  secret = null # sensitive\n  value  = \"visible\"\n}",
+		},
+		"null": {
+			schema: stringSchema,
+			value:  cty.ObjectVal(map[string]cty.Value{"value": cty.NullVal(cty.String)}),
+		},
+		"empty string": {
+			schema: stringSchema,
+			value:  cty.ObjectVal(map[string]cty.Value{"value": cty.StringVal("")}),
+		},
+		"unicode": {
+			schema: stringSchema,
+			value:  cty.ObjectVal(map[string]cty.Value{"value": cty.StringVal("café 日本語 👩🏽‍💻 e\u0301")}),
+		},
+		"escaping": {
+			schema: stringSchema,
+			value:  cty.ObjectVal(map[string]cty.Value{"value": cty.StringVal("\"quoted\" \\path\\ ${literal} %{literal} <>&")}),
+		},
+		"multiline": {
+			schema: stringSchema,
+			value:  cty.ObjectVal(map[string]cty.Value{"value": cty.StringVal("line1\n\nline2\r\nline3\tend")}),
+			want:   "resource \"test_resource\" \"example\" {\n  value = \"line1\\n\\nline2\\r\\nline3\\tend\"\n}",
+		},
+		"json": {
+			schema: stringSchema,
+			value:  cty.ObjectVal(map[string]cty.Value{"value": cty.StringVal(`{"a":[1,2],"b":{"c":"d"}}`)}),
+		},
+		"nested": {
+			schema: &configschema.Block{
+				Attributes: map[string]*configschema.Attribute{
+					"tags": {Type: cty.Map(cty.List(cty.String)), Optional: true},
+				},
+				BlockTypes: map[string]*configschema.NestedBlock{
+					"network": {
+						Nesting: configschema.NestingList,
+						Block: configschema.Block{Attributes: map[string]*configschema.Attribute{
+							"address":     {Type: cty.String, Optional: true},
+							"subnet_name": {Type: cty.String, Optional: true},
+						}},
+					},
+				},
+			},
+			value: cty.ObjectVal(map[string]cty.Value{
+				"tags": cty.MapVal(map[string]cty.Value{
+					"日本語":             cty.ListVal([]cty.Value{cty.StringVal("a\nb"), cty.StringVal("café")}),
+					"key with spaces": cty.ListValEmpty(cty.String),
+				}),
+				"network": cty.ListVal([]cty.Value{
+					cty.ObjectVal(map[string]cty.Value{"address": cty.StringVal("10.0.0.1"), "subnet_name": cty.StringVal("one")}),
+					cty.ObjectVal(map[string]cty.Value{"address": cty.StringVal("10.0.0.2"), "subnet_name": cty.StringVal("two")}),
+				}),
+			}),
+		},
+	}
+
+	for name, tc := range tcs {
+		t.Run(name, func(t *testing.T) {
+			r, diags := GenerateResourceContents(addr, tc.schema, addrs.LocalProviderConfig{LocalName: "test"}, tc.value, tc.forceProvider)
+			if diags.HasErrors() {
+				t.Fatal(diags.Err())
+			}
+			got := r.String()
+
+			// Output must match formatting the body on its own and then
+			// formatting it again inside the resource block.
+			want := string(hclwrite.Format([]byte(resourceHeader(addr) + string(hclwrite.Format(r.Body)) + "}")))
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Errorf("output differs from formatting the body twice (-want +got):\n%s", diff)
+			}
+			if tc.want != "" {
+				if diff := cmp.Diff(tc.want, got); diff != "" {
+					t.Errorf("unexpected output (-want +got):\n%s", diff)
+				}
+			}
+			if _, diags := hclsyntax.ParseConfig(r.Body, "body.tf", hcl.InitialPos); diags.HasErrors() {
+				t.Errorf("body is not valid HCL: %s", diags.Error())
+			}
+		})
 	}
 }

@@ -1,4 +1,4 @@
-// Copyright (c) HashiCorp, Inc.
+// Copyright IBM Corp. 2014, 2026
 // SPDX-License-Identifier: BUSL-1.1
 
 package terraform
@@ -12,6 +12,7 @@ import (
 	"github.com/hashicorp/terraform/internal/addrs"
 	"github.com/hashicorp/terraform/internal/configs"
 	"github.com/hashicorp/terraform/internal/didyoumean"
+	"github.com/hashicorp/terraform/internal/lang"
 	"github.com/hashicorp/terraform/internal/tfdiags"
 )
 
@@ -52,21 +53,10 @@ func (e *Evaluator) StaticValidateReference(ref *addrs.Reference, modAddr addrs.
 }
 
 func (e *Evaluator) staticValidateReference(ref *addrs.Reference, modCfg *configs.Config, self addrs.Referenceable, source addrs.Referenceable) tfdiags.Diagnostics {
-	if ref.Subject == addrs.Self {
-		// The "self" address is a special alias for the address given as
-		// our self parameter here, if present.
+	if _, ok := ref.Subject.(addrs.SelfType); ok {
 		if self == nil {
 			var diags tfdiags.Diagnostics
-			diags = diags.Append(&hcl.Diagnostic{
-				Severity: hcl.DiagError,
-				Summary:  `Invalid "self" reference`,
-				// This detail message mentions some current practice that
-				// this codepath doesn't really "know about". If the "self"
-				// object starts being supported in more contexts later then
-				// we'll need to adjust this message.
-				Detail:  `The "self" object is not available in this context. This object can be used only in resource provisioner, connection, and postcondition blocks.`,
-				Subject: ref.SourceRange.ToHCL().Ptr(),
-			})
+			diags = diags.Append(lang.SelfContextDiagnostics(ref))
 			return diags
 		}
 
@@ -303,7 +293,7 @@ func staticValidateResourceReference(modCfg *configs.Config, addr addrs.Resource
 				diags = diags.Append(&hcl.Diagnostic{
 					Severity: hcl.DiagError,
 					Summary:  `Invalid list resource traversal`,
-					Detail:   fmt.Sprintf(`The first step in the traversal for a %s resource must be an attribute "data", but got %q instead.`, modeAdjective, remain[0]),
+					Detail:   fmt.Sprintf(`The first step in the traversal for a %s resource must be an attribute "data".`, modeAdjective),
 					Subject:  rng.ToHCL().Ptr(),
 				})
 				return diags
@@ -315,7 +305,7 @@ func staticValidateResourceReference(modCfg *configs.Config, addr addrs.Resource
 				diags = diags.Append(&hcl.Diagnostic{
 					Severity: hcl.DiagError,
 					Summary:  `Invalid list resource traversal`,
-					Detail:   fmt.Sprintf(`The second step in the traversal for a %s resource must be an index, but got %q instead.`, modeAdjective, remain[0]),
+					Detail:   fmt.Sprintf(`The second step in the traversal for a %s resource must be an index.`, modeAdjective),
 					Subject:  rng.ToHCL().Ptr(),
 				})
 				return diags
@@ -331,7 +321,7 @@ func staticValidateResourceReference(modCfg *configs.Config, addr addrs.Resource
 				diags = diags.Append(&hcl.Diagnostic{
 					Severity: hcl.DiagError,
 					Summary:  `Invalid list resource traversal`,
-					Detail:   fmt.Sprintf(`The third step in the traversal for a %s resource must be an attribute "state" or "identity", but got %q instead.`, modeAdjective, remain[0]),
+					Detail:   fmt.Sprintf(`The third step in the traversal for a %s resource must be an attribute "state" or "identity".`, modeAdjective),
 					Subject:  rng.ToHCL().Ptr(),
 				})
 				return diags
@@ -340,7 +330,7 @@ func staticValidateResourceReference(modCfg *configs.Config, addr addrs.Resource
 				diags = diags.Append(&hcl.Diagnostic{
 					Severity: hcl.DiagError,
 					Summary:  `Invalid list resource traversal`,
-					Detail:   fmt.Sprintf(`The third step in the traversal for a %s resource must be an attribute "state" or "identity", but got %q instead.`, modeAdjective, stateOrIdent.Name),
+					Detail:   fmt.Sprintf(`The third step in the traversal for a %s resource must be an attribute "state" or "identity".`, modeAdjective),
 					Subject:  rng.ToHCL().Ptr(),
 				})
 				return diags

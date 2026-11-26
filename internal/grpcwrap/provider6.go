@@ -1,11 +1,14 @@
-// Copyright (c) HashiCorp, Inc.
+// Copyright IBM Corp. 2014, 2026
 // SPDX-License-Identifier: BUSL-1.1
 
 package grpcwrap
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/function"
@@ -14,6 +17,9 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
+
+	"github.com/hashicorp/terraform/internal/backend/pluggable/chunks"
+	proto6 "github.com/hashicorp/terraform/internal/tfplugin6"
 
 	"github.com/hashicorp/terraform/internal/plugin6/convert"
 	"github.com/hashicorp/terraform/internal/providers"
@@ -31,10 +37,16 @@ func Provider6(p providers.Interface) tfplugin6.ProviderServer {
 	}
 }
 
+var _ tfplugin6.ProviderServer = &provider6{}
+
 type provider6 struct {
 	provider        providers.Interface
 	schema          providers.GetProviderSchemaResponse
 	identitySchemas providers.GetResourceIdentitySchemasResponse
+
+	chunkSize int64
+
+	tfplugin6.UnimplementedProviderServer
 }
 
 func (p *provider6) GetMetadata(_ context.Context, req *tfplugin6.GetMetadata_Request) (*tfplugin6.GetMetadata_Response, error) {
@@ -110,22 +122,6 @@ func (p *provider6) GetProviderSchema(_ context.Context, req *tfplugin6.GetProvi
 			},
 		}
 
-		if act.Unlinked != nil {
-			newAct.Type = &tfplugin6.ActionSchema_Unlinked_{}
-		} else if act.Lifecycle != nil {
-			newAct.Type = &tfplugin6.ActionSchema_Lifecycle_{
-				Lifecycle: &tfplugin6.ActionSchema_Lifecycle{
-					Executes:       convert.ExecutionOrderToProto(act.Lifecycle.Exectues),
-					LinkedResource: convert.LinkedResourceToProto(act.Lifecycle.LinkedResource),
-				},
-			}
-		} else if act.Linked != nil {
-			newAct.Type = &tfplugin6.ActionSchema_Linked_{
-				Linked: &tfplugin6.ActionSchema_Linked{
-					LinkedResources: convert.LinkedResourcesToProto(act.Linked.LinkedResources),
-				},
-			}
-		}
 		resp.ActionSchemas[typ] = &newAct
 	}
 
@@ -133,6 +129,7 @@ func (p *provider6) GetProviderSchema(_ context.Context, req *tfplugin6.GetProvi
 		GetProviderSchemaOptional: p.schema.ServerCapabilities.GetProviderSchemaOptional,
 		PlanDestroy:               p.schema.ServerCapabilities.PlanDestroy,
 		MoveResourceState:         p.schema.ServerCapabilities.MoveResourceState,
+		GenerateResourceConfig:    p.schema.ServerCapabilities.GenerateResourceConfig,
 	}
 
 	// include any diagnostics from the original GetSchema call
@@ -579,6 +576,10 @@ func (p *provider6) ImportResourceState(_ context.Context, req *tfplugin6.Import
 	return resp, nil
 }
 
+func (p *provider6) GenerateResourceConfig(context.Context, *tfplugin6.GenerateResourceConfig_Request) (*tfplugin6.GenerateResourceConfig_Response, error) {
+	panic("not implemented")
+}
+
 func (p *provider6) MoveResourceState(_ context.Context, request *tfplugin6.MoveResourceState_Request) (*tfplugin6.MoveResourceState_Response, error) {
 	resp := &tfplugin6.MoveResourceState_Response{}
 
@@ -911,19 +912,267 @@ func (p *provider6) ListResource(req *tfplugin6.ListResource_Request, res tfplug
 }
 
 func (p *provider6) ValidateStateStoreConfig(ctx context.Context, req *tfplugin6.ValidateStateStore_Request) (*tfplugin6.ValidateStateStore_Response, error) {
-	panic("not implemented")
+	resp := &tfplugin6.ValidateStateStore_Response{}
+
+	s, ok := p.schema.StateStores[req.TypeName]
+	if !ok {
+		diag := &tfplugin6.Diagnostic{
+			Severity: tfplugin6.Diagnostic_ERROR,
+			Summary:  "Unsupported state store type",
+			Detail:   fmt.Sprintf("This provider doesn't include a state store called %q", req.TypeName),
+		}
+		resp.Diagnostics = append(resp.Diagnostics, diag)
+		return resp, nil
+	}
+	ty := s.Body.ImpliedType()
+
+	configVal, err := decodeDynamicValue6(req.Config, ty)
+	if err != nil {
+		resp.Diagnostics = convert.AppendProtoDiag(resp.Diagnostics, err)
+		return resp, nil
+	}
+
+	prepareResp := p.provider.ValidateStateStoreConfig(providers.ValidateStateStoreConfigRequest{
+		TypeName: req.TypeName,
+		Config:   configVal,
+	})
+
+	resp.Diagnostics = convert.AppendProtoDiag(resp.Diagnostics, prepareResp.Diagnostics)
+	return resp, nil
 }
 
 func (p *provider6) ConfigureStateStore(ctx context.Context, req *tfplugin6.ConfigureStateStore_Request) (*tfplugin6.ConfigureStateStore_Response, error) {
-	panic("not implemented")
+	resp := &tfplugin6.ConfigureStateStore_Response{}
+
+	s, ok := p.schema.StateStores[req.TypeName]
+	if !ok {
+		diag := &tfplugin6.Diagnostic{
+			Severity: tfplugin6.Diagnostic_ERROR,
+			Summary:  "Unsupported state store type",
+			Detail:   fmt.Sprintf("This provider doesn't include a state store called %q", req.TypeName),
+		}
+		resp.Diagnostics = append(resp.Diagnostics, diag)
+		return resp, nil
+	}
+	ty := s.Body.ImpliedType()
+
+	configVal, err := decodeDynamicValue6(req.Config, ty)
+	if err != nil {
+		resp.Diagnostics = convert.AppendProtoDiag(resp.Diagnostics, err)
+		return resp, nil
+	}
+
+	configureResp := p.provider.ConfigureStateStore(providers.ConfigureStateStoreRequest{
+		TypeName: req.TypeName,
+		Config:   configVal,
+		Capabilities: providers.StateStoreClientCapabilities{
+			ChunkSize: chunks.DefaultStateStoreChunkSize,
+		},
+	})
+
+	// Validate the returned chunk size value
+	if configureResp.Capabilities.ChunkSize == 0 || configureResp.Capabilities.ChunkSize > chunks.MaxStateStoreChunkSize {
+		diag := &tfplugin6.Diagnostic{
+			Severity: tfplugin6.Diagnostic_ERROR,
+			Summary:  "Failed to negotiate acceptable chunk size",
+			Detail: fmt.Sprintf("Expected size > 0 and <= %d bytes, provider wants %d bytes",
+				chunks.MaxStateStoreChunkSize, configureResp.Capabilities.ChunkSize),
+		}
+		resp.Diagnostics = append(resp.Diagnostics, diag)
+		return resp, nil
+	}
+
+	// If this isn't present, chunk size is 0 and downstream code
+	// acts like there is no state at all.
+	p.chunkSize = configureResp.Capabilities.ChunkSize
+
+	resp.Diagnostics = convert.AppendProtoDiag(resp.Diagnostics, configureResp.Diagnostics)
+	resp.Capabilities = &tfplugin6.StateStoreServerCapabilities{
+		ChunkSize: configureResp.Capabilities.ChunkSize,
+	}
+	return resp, nil
+}
+
+func (p *provider6) ReadStateBytes(req *tfplugin6.ReadStateBytes_Request, srv tfplugin6.Provider_ReadStateBytesServer) error {
+	stateReadResp := p.provider.ReadStateBytes(providers.ReadStateBytesRequest{
+		TypeName: req.TypeName,
+		StateId:  req.StateId,
+	})
+
+	state := stateReadResp.Bytes
+	reader := bytes.NewReader(state)
+	totalLength := reader.Size() // length in bytes
+	rangeStart := 0
+
+	for {
+		var diags []*proto6.Diagnostic
+		readBytes := make([]byte, p.chunkSize)
+		byteCount, err := reader.Read(readBytes)
+		if err != nil && !errors.Is(err, io.EOF) {
+			diags := []*proto6.Diagnostic{
+				{
+					Severity: proto6.Diagnostic_ERROR,
+					Summary:  "Error reading from state file",
+					Detail: fmt.Sprintf("State store %s experienced an error when reading from the state file for workspace %s: %s",
+						req.TypeName,
+						req.StateId,
+						err,
+					),
+				},
+			}
+			err := srv.Send(&proto6.ReadStateBytes_Response{
+				// Zero values accompany the error diagnostic
+				Bytes:       nil,
+				TotalLength: 0,
+				Range: &proto6.StateRange{
+					Start: 0,
+					End:   0,
+				},
+				Diagnostics: diags,
+			})
+			if err != nil {
+				return err
+			}
+		}
+
+		if byteCount == 0 {
+			// The previous iteration read the last byte of the data.
+			return nil
+		}
+
+		err = srv.Send(&proto6.ReadStateBytes_Response{
+			Bytes:       readBytes[0:byteCount],
+			TotalLength: int64(totalLength),
+			Range: &proto6.StateRange{
+				Start: int64(rangeStart),
+				End:   int64(rangeStart+byteCount) - 1,
+			},
+			Diagnostics: diags,
+		})
+		if err != nil {
+			return err
+		}
+
+		// Track progress to ensure Range values are correct.
+		rangeStart += byteCount
+	}
+}
+
+func (p *provider6) WriteStateBytes(srv tfplugin6.Provider_WriteStateBytesServer) error {
+	var typeName string
+	var stateId string
+
+	state := bytes.Buffer{}
+	var grpcErr error
+	var totalReceivedBytes int
+	var expectedTotalLength int64
+	for {
+		chunk, err := srv.Recv()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			grpcErr = fmt.Errorf("wrapped err: %w", err)
+			break
+		}
+		if expectedTotalLength == 0 {
+			// On the first iteration
+			expectedTotalLength = chunk.TotalLength // record expected length
+			if chunk.Meta != nil {
+				// We expect the Meta to be set on the first message, only
+				typeName = chunk.Meta.TypeName
+				stateId = chunk.Meta.StateId
+			} else {
+				panic("expected Meta to be set on first chunk sent to WriteStateBytes")
+			}
+		}
+
+		n, err := state.Write(chunk.Bytes)
+		if err != nil {
+			return fmt.Errorf("error writing state: %w", err)
+		}
+		totalReceivedBytes += n
+	}
+
+	if grpcErr != nil {
+		return grpcErr
+	}
+
+	if int64(totalReceivedBytes) != expectedTotalLength {
+		return fmt.Errorf("expected to receive state in %d bytes, actually received %d bytes", expectedTotalLength, totalReceivedBytes)
+	}
+
+	if totalReceivedBytes == 0 {
+		// Even an empty state file has content; no bytes is not valid
+		return errors.New("No state data received from Terraform: No state data was received from Terraform. This is a bug and should be reported.")
+	}
+
+	resp := p.provider.WriteStateBytes(providers.WriteStateBytesRequest{
+		StateId:  stateId,
+		TypeName: typeName,
+		Bytes:    state.Bytes(),
+	})
+
+	err := srv.SendAndClose(&proto6.WriteStateBytes_Response{
+		Diagnostics: convert.AppendProtoDiag([]*proto6.Diagnostic{}, resp.Diagnostics),
+	})
+
+	return err
+}
+
+func (p *provider6) LockState(ctx context.Context, req *tfplugin6.LockState_Request) (*tfplugin6.LockState_Response, error) {
+	lockResp := p.provider.LockState(providers.LockStateRequest{
+		TypeName:  req.TypeName,
+		StateId:   req.StateId,
+		Operation: req.Operation,
+	})
+
+	resp := &tfplugin6.LockState_Response{
+		LockId:      lockResp.LockId,
+		Diagnostics: convert.AppendProtoDiag([]*proto6.Diagnostic{}, lockResp.Diagnostics),
+	}
+
+	return resp, nil
+}
+
+func (p *provider6) UnlockState(ctx context.Context, req *tfplugin6.UnlockState_Request) (*tfplugin6.UnlockState_Response, error) {
+	unlockResp := p.provider.UnlockState(providers.UnlockStateRequest{
+		TypeName: req.TypeName,
+		StateId:  req.StateId,
+		LockId:   req.LockId,
+	})
+
+	resp := &tfplugin6.UnlockState_Response{
+		Diagnostics: convert.AppendProtoDiag([]*proto6.Diagnostic{}, unlockResp.Diagnostics),
+	}
+
+	return resp, nil
 }
 
 func (p *provider6) GetStates(ctx context.Context, req *tfplugin6.GetStates_Request) (*tfplugin6.GetStates_Response, error) {
-	panic("not implemented")
+	getStatesResp := p.provider.GetStates(providers.GetStatesRequest{
+		TypeName: req.TypeName,
+	})
+
+	resp := &tfplugin6.GetStates_Response{
+		StateId:     getStatesResp.States,
+		Diagnostics: convert.AppendProtoDiag([]*tfplugin6.Diagnostic{}, getStatesResp.Diagnostics),
+	}
+
+	return resp, nil
 }
 
 func (p *provider6) DeleteState(ctx context.Context, req *tfplugin6.DeleteState_Request) (*tfplugin6.DeleteState_Response, error) {
-	panic("not implemented")
+	deleteStatesResp := p.provider.DeleteState(providers.DeleteStateRequest{
+		TypeName: req.TypeName,
+		StateId:  req.StateId,
+	})
+
+	resp := &tfplugin6.DeleteState_Response{
+		Diagnostics: convert.AppendProtoDiag([]*tfplugin6.Diagnostic{}, deleteStatesResp.Diagnostics),
+	}
+
+	return resp, nil
 }
 
 func (p *provider6) PlanAction(_ context.Context, req *tfplugin6.PlanAction_Request) (*tfplugin6.PlanAction_Response, error) {
@@ -941,55 +1190,14 @@ func (p *provider6) PlanAction(_ context.Context, req *tfplugin6.PlanAction_Requ
 		return resp, nil
 	}
 
-	linkedResouceSchemas := actionSchema.LinkedResources()
-	inputLinkedResources := make([]providers.LinkedResourcePlanData, 0, len(req.LinkedResources))
-
-	for i, lr := range req.LinkedResources {
-		resourceSchema, ok := p.schema.ResourceTypes[linkedResouceSchemas[i].TypeName]
-		if !ok {
-			return nil, fmt.Errorf("linked resource schema not found for type %q in action %q", linkedResouceSchemas[i].TypeName, req.ActionType)
-		}
-
-		linkedResourceTy := resourceSchema.Body.ImpliedType()
-		linkedResourceIdentityTy := resourceSchema.Identity.ImpliedType()
-
-		priorState, err := decodeDynamicValue6(lr.PriorState, linkedResourceTy)
-		if err != nil {
-			return nil, fmt.Errorf("failed to decode prior state for linked resource #%d (%q) in action %q: %w", i, linkedResouceSchemas[i].TypeName, req.ActionType, err)
-		}
-
-		config, err := decodeDynamicValue6(lr.Config, linkedResourceTy)
-		if err != nil {
-			return nil, fmt.Errorf("failed to decode config for linked resource #%d (%q) in action %q: %w", i, linkedResouceSchemas[i].TypeName, req.ActionType, err)
-		}
-
-		var priorIdentity cty.Value
-		if lr.PriorIdentity != nil && lr.PriorIdentity.IdentityData != nil {
-			priorIdentity, err = decodeDynamicValue6(lr.PriorIdentity.IdentityData, linkedResourceIdentityTy)
-			if err != nil {
-				return nil, fmt.Errorf("failed to decode prior identity for linked resource #%d (%q) in action %q: %w", i, linkedResouceSchemas[i].TypeName, req.ActionType, err)
-			}
-		} else {
-			priorIdentity = cty.NullVal(linkedResourceIdentityTy)
-		}
-
-		plannedState, err := decodeDynamicValue6(lr.PlannedState, linkedResourceTy)
-		if err != nil {
-			return nil, fmt.Errorf("failed to decode planned state for linked resource #%d (%q) in action %q: %w", i, linkedResouceSchemas[i].TypeName, req.ActionType, err)
-		}
-
-		inputLinkedResources = append(inputLinkedResources, providers.LinkedResourcePlanData{
-			PriorState:    priorState,
-			Config:        config,
-			PriorIdentity: priorIdentity,
-			PlannedState:  plannedState,
-		})
-	}
-
 	planResp := p.provider.PlanAction(providers.PlanActionRequest{
 		ActionType:         req.ActionType,
 		ProposedActionData: configVal,
-		LinkedResources:    inputLinkedResources,
+		ClientCapabilities: providers.ClientCapabilities{
+			DeferralAllowed:            true,
+			WriteOnlyAttributesAllowed: true,
+			ComputedBlocksAllowed:      true,
+		},
 	})
 
 	resp.Diagnostics = convert.AppendProtoDiag(resp.Diagnostics, planResp.Diagnostics)
@@ -998,28 +1206,6 @@ func (p *provider6) PlanAction(_ context.Context, req *tfplugin6.PlanAction_Requ
 	}
 
 	resp.Deferred = convert.DeferredToProto(planResp.Deferred)
-
-	linkedResources := make([]*tfplugin6.PlanAction_Response_LinkedResource, 0, len(planResp.LinkedResources))
-	for _, linked := range planResp.LinkedResources {
-		plannedState, err := encodeDynamicValue6(linked.PlannedState, linked.PlannedState.Type())
-		if err != nil {
-			resp.Diagnostics = convert.AppendProtoDiag(resp.Diagnostics, err)
-			continue
-		}
-
-		plannedIdentity, err := encodeDynamicValue6(linked.PlannedIdentity, linked.PlannedIdentity.Type())
-		if err != nil {
-			resp.Diagnostics = convert.AppendProtoDiag(resp.Diagnostics, err)
-			continue
-		}
-		linkedResources = append(linkedResources, &tfplugin6.PlanAction_Response_LinkedResource{
-			PlannedState: plannedState,
-			PlannedIdentity: &tfplugin6.ResourceIdentityData{
-				IdentityData: plannedIdentity,
-			},
-		})
-	}
-	resp.LinkedResources = linkedResources
 
 	return resp, nil
 }
@@ -1037,55 +1223,14 @@ func (p *provider6) InvokeAction(req *tfplugin6.InvokeAction_Request, server tfp
 		return err
 	}
 
-	linkedResourceData := make([]providers.LinkedResourceInvokeData, 0, len(req.LinkedResources))
-	linkedResourceSchemas := actionSchema.LinkedResources()
-	if len(linkedResourceSchemas) != len(req.LinkedResources) {
-		return fmt.Errorf("expected %d linked resources for action %q, got %d", len(linkedResourceSchemas), req.ActionType, len(req.LinkedResources))
-	}
-	for i, lr := range req.LinkedResources {
-		resourceSchema, ok := p.schema.ResourceTypes[linkedResourceSchemas[i].TypeName]
-		if !ok {
-			return fmt.Errorf("linked resource schema not found for type %q in action %q", linkedResourceSchemas[i].TypeName, req.ActionType)
-		}
-
-		linkedResourceTy := resourceSchema.Body.ImpliedType()
-		linkedResourceIdentityTy := resourceSchema.Identity.ImpliedType()
-
-		priorState, err := decodeDynamicValue6(lr.PriorState, linkedResourceTy)
-		if err != nil {
-			return fmt.Errorf("failed to decode prior state for linked resource #%d (%q) in action %q: %w", i, linkedResourceSchemas[i].TypeName, req.ActionType, err)
-		}
-
-		plannedState, err := decodeDynamicValue6(lr.PlannedState, linkedResourceTy)
-		if err != nil {
-			return fmt.Errorf("failed to decode planned state for linked resource #%d (%q) in action %q: %w", i, linkedResourceSchemas[i].TypeName, req.ActionType, err)
-		}
-
-		config, err := decodeDynamicValue6(lr.Config, linkedResourceTy)
-		if err != nil {
-			return fmt.Errorf("failed to decode config for linked resource #%d (%q) in action %q: %w", i, linkedResourceSchemas[i].TypeName, req.ActionType, err)
-		}
-
-		plannedIdentity := cty.NullVal(linkedResourceIdentityTy)
-		if lr.PlannedIdentity != nil && lr.PlannedIdentity.IdentityData != nil {
-			plannedIdentity, err = decodeDynamicValue6(lr.PlannedIdentity.IdentityData, linkedResourceIdentityTy)
-			if err != nil {
-				return fmt.Errorf("failed to decode planned identity for linked resource #%d (%q) in action %q: %w", i, linkedResourceSchemas[i].TypeName, req.ActionType, err)
-			}
-		}
-
-		linkedResourceData = append(linkedResourceData, providers.LinkedResourceInvokeData{
-			PriorState:      priorState,
-			PlannedState:    plannedState,
-			Config:          config,
-			PlannedIdentity: plannedIdentity,
-		})
-	}
-
 	invokeResp := p.provider.InvokeAction(providers.InvokeActionRequest{
 		ActionType:        req.ActionType,
 		PlannedActionData: configVal,
-		LinkedResources:   linkedResourceData,
+		ClientCapabilities: providers.ClientCapabilities{
+			DeferralAllowed:            true,
+			WriteOnlyAttributesAllowed: true,
+			ComputedBlocksAllowed:      true,
+		},
 	})
 
 	if invokeResp.Diagnostics.HasErrors() {
@@ -1104,31 +1249,8 @@ func (p *provider6) InvokeAction(req *tfplugin6.InvokeAction_Request, server tfp
 			})
 
 		case providers.InvokeActionEvent_Completed:
-			completed := &tfplugin6.InvokeAction_Event_Completed{
-				LinkedResources: []*tfplugin6.InvokeAction_Event_Completed_LinkedResource{},
-			}
+			completed := &tfplugin6.InvokeAction_Event_Completed{}
 			completed.Diagnostics = convert.AppendProtoDiag(completed.Diagnostics, invokeEvt.Diagnostics)
-
-			for _, lr := range invokeEvt.LinkedResources {
-				newState, err := encodeDynamicValue6(lr.NewState, lr.NewState.Type())
-				if err != nil {
-					return fmt.Errorf("failed to encode new state for linked resource: %w", err)
-				}
-
-				newIdentity, err := encodeDynamicValue6(lr.NewIdentity, lr.NewIdentity.Type())
-				if err != nil {
-					return fmt.Errorf("failed to encode new identity for linked resource: %w", err)
-
-				}
-
-				completed.LinkedResources = append(completed.LinkedResources, &tfplugin6.InvokeAction_Event_Completed_LinkedResource{
-					NewState: newState,
-					NewIdentity: &tfplugin6.ResourceIdentityData{
-						IdentityData: newIdentity,
-					},
-					RequiresReplace: lr.RequiresReplace,
-				})
-			}
 
 			err := server.Send(&tfplugin6.InvokeAction_Event{
 				Type: &tfplugin6.InvokeAction_Event_Completed_{
@@ -1143,6 +1265,26 @@ func (p *provider6) InvokeAction(req *tfplugin6.InvokeAction_Request, server tfp
 	}
 
 	return nil
+}
+
+func (p *provider6) ValidateActionConfig(_ context.Context, req *tfplugin6.ValidateActionConfig_Request) (*tfplugin6.ValidateActionConfig_Response, error) {
+	resp := &tfplugin6.ValidateActionConfig_Response{}
+	ty := p.schema.Actions[req.TypeName].ConfigSchema.ImpliedType()
+
+	configVal, err := decodeDynamicValue6(req.Config, ty)
+	if err != nil {
+		resp.Diagnostics = convert.AppendProtoDiag(resp.Diagnostics, err)
+		return resp, nil
+	}
+
+	protoReq := providers.ValidateActionConfigRequest{
+		TypeName: req.TypeName,
+		Config:   configVal,
+	}
+
+	validateResp := p.provider.ValidateActionConfig(protoReq)
+	resp.Diagnostics = convert.AppendProtoDiag(resp.Diagnostics, validateResp.Diagnostics)
+	return resp, nil
 }
 
 func (p *provider6) StopProvider(context.Context, *tfplugin6.StopProvider_Request) (*tfplugin6.StopProvider_Response, error) {

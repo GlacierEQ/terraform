@@ -1,4 +1,4 @@
-// Copyright (c) HashiCorp, Inc.
+// Copyright IBM Corp. 2014, 2026
 // SPDX-License-Identifier: BUSL-1.1
 
 package genconfig
@@ -22,43 +22,73 @@ import (
 	"github.com/hashicorp/terraform/internal/tfdiags"
 )
 
+// ImportGroup represents one or more resource and import configuration blocks.
+type ImportGroup struct {
+	Imports []ResourceImport
+}
+
+// ResourceImport pairs up the import and associated resource when generating
+// configuration, so that query output can be more structured for easier
+// consumption.
+type ResourceImport struct {
+	ImportBody []byte
+	Resource   Resource
+}
+
 type Resource struct {
+	Addr addrs.AbsResourceInstance
+
 	// HCL Body of the resource, which is the attributes and blocks
 	// that are part of the resource.
 	Body []byte
-
-	// Import is the HCL code for the import block. This is only
-	// generated for list resource results.
-	Import  []byte
-	Addr    addrs.AbsResourceInstance
-	Results []*Resource
 }
 
-func (r *Resource) String() string {
+func resourceHeader(addr addrs.AbsResourceInstance) string {
+	return fmt.Sprintf("resource %q %q {\n", addr.Resource.Resource.Type, addr.Resource.Resource.Name)
+}
+
+func (r Resource) String() string {
 	var buf strings.Builder
-	switch r.Addr.Resource.Resource.Mode {
-	case addrs.ListResourceMode:
-		last := len(r.Results) - 1
-		// sort the results by their keys so the output is consistent
-		for idx, managed := range r.Results {
-			if managed.Body != nil {
-				buf.WriteString(managed.String())
-				buf.WriteString("\n")
-			}
-			if managed.Import != nil {
-				buf.WriteString(string(managed.Import))
-				buf.WriteString("\n")
-			}
-			if idx != last {
-				buf.WriteString("\n")
-			}
-		}
-	case addrs.ManagedResourceMode:
-		buf.WriteString(fmt.Sprintf("resource %q %q {\n", r.Addr.Resource.Resource.Type, r.Addr.Resource.Resource.Name))
-		buf.Write(r.Body)
-		buf.WriteString("}")
-	default:
-		panic(fmt.Errorf("unsupported resource mode %s", r.Addr.Resource.Resource.Mode))
+	buf.WriteString(resourceHeader(r.Addr))
+	buf.Write(r.Body)
+	buf.WriteString("}")
+	return buf.String()
+}
+
+func (i ImportGroup) String() string {
+	var buf strings.Builder
+
+	for _, imp := range i.Imports {
+		buf.WriteString(imp.Resource.String())
+		buf.WriteString("\n\n")
+		buf.WriteString(string(imp.ImportBody))
+		buf.WriteString("\n\n")
+	}
+
+	// The output better be valid HCL which can be parsed and formatted.
+	formatted := hclwrite.Format([]byte(buf.String()))
+	return string(formatted)
+}
+
+func (i ImportGroup) ResourcesString() string {
+	var buf strings.Builder
+
+	for _, imp := range i.Imports {
+		buf.WriteString(imp.Resource.String())
+		buf.WriteString("\n")
+	}
+
+	// The output better be valid HCL which can be parsed and formatted.
+	formatted := hclwrite.Format([]byte(buf.String()))
+	return string(formatted)
+}
+
+func (i ImportGroup) ImportsString() string {
+	var buf strings.Builder
+
+	for _, imp := range i.Imports {
+		buf.WriteString(string(imp.ImportBody))
+		buf.WriteString("\n")
 	}
 
 	// The output better be valid HCL which can be parsed and formatted.
@@ -75,52 +105,57 @@ func (r *Resource) String() string {
 func GenerateResourceContents(addr addrs.AbsResourceInstance,
 	schema *configschema.Block,
 	pc addrs.LocalProviderConfig,
-	stateVal cty.Value) (*Resource, tfdiags.Diagnostics) {
+	configVal cty.Value,
+	forceProviderAddr bool,
+) (Resource, tfdiags.Diagnostics) {
 	var buf strings.Builder
 
 	var diags tfdiags.Diagnostics
 
-	if pc.LocalName != addr.Resource.Resource.ImpliedProvider() || pc.Alias != "" {
+	generateProviderAddr := pc.LocalName != addr.Resource.Resource.ImpliedProvider() || pc.Alias != ""
+
+	if generateProviderAddr || forceProviderAddr {
 		buf.WriteString(strings.Repeat(" ", 2))
 		buf.WriteString(fmt.Sprintf("provider = %s\n", pc.StringCompact()))
 	}
 
-	if stateVal.RawEquals(cty.NilVal) {
+	if configVal.RawEquals(cty.NilVal) {
 		diags = diags.Append(writeConfigAttributes(addr, &buf, schema.Attributes, 2))
 		diags = diags.Append(writeConfigBlocks(addr, &buf, schema.BlockTypes, 2))
 	} else {
-		diags = diags.Append(writeConfigAttributesFromExisting(addr, &buf, stateVal, schema.Attributes, 2, optionalOrRequiredProcessor))
-		diags = diags.Append(writeConfigBlocksFromExisting(addr, &buf, stateVal, schema.BlockTypes, 2))
+		diags = diags.Append(writeConfigAttributesFromExisting(addr, &buf, configVal, schema.Attributes, 2))
+		diags = diags.Append(writeConfigBlocksFromExisting(addr, &buf, configVal, schema.BlockTypes, 2))
 	}
 
-	// The output better be valid HCL which can be parsed and formatted.
-	formatted := hclwrite.Format([]byte(buf.String()))
-	return &Resource{
-		Body: formatted,
-		Addr: addr,
-	}, diags
+	header := resourceHeader(addr)
+	formatted := hclwrite.Format([]byte(header + buf.String() + "}"))
+	return Resource{Addr: addr, Body: formatted[len(header) : len(formatted)-1]}, diags
+}
+
+// ResourceListElement is a single Resource state and identity pair derived from
+// a list resource response.
+type ResourceListElement struct {
+	// Config is the cty value extracted from the resource state which is
+	// intended to be written into the HCL resource block.
+	Config cty.Value
+
+	Identity cty.Value
+
+	// ExpansionEnum is a unique enumeration of the list resource address relative to its expanded siblings.
+	ExpansionEnum int
 }
 
 func GenerateListResourceContents(addr addrs.AbsResourceInstance,
 	schema *configschema.Block,
 	idSchema *configschema.Object,
 	pc addrs.LocalProviderConfig,
-	stateVal cty.Value,
-) (*Resource, tfdiags.Diagnostics) {
-	var diags tfdiags.Diagnostics
-	if !stateVal.CanIterateElements() {
-		diags = diags.Append(
-			hcl.Diagnostic{
-				Severity: hcl.DiagError,
-				Summary:  "Invalid resource instance value",
-				Detail:   fmt.Sprintf("Resource instance %s has nil or non-iterable value", addr),
-			})
-		return nil, diags
-	}
+	resources []ResourceListElement,
+) (ImportGroup, tfdiags.Diagnostics) {
 
-	ret := make([]*Resource, stateVal.LengthInt())
-	iter := stateVal.ElementIterator()
-	for idx := 0; iter.Next(); idx++ {
+	var diags tfdiags.Diagnostics
+	ret := ImportGroup{}
+
+	for idx, res := range resources {
 		// Generate a unique resource name for each instance in the list.
 		resAddr := addrs.AbsResourceInstance{
 			Module: addr.Module,
@@ -128,44 +163,45 @@ func GenerateListResourceContents(addr addrs.AbsResourceInstance,
 				Resource: addrs.Resource{
 					Mode: addrs.ManagedResourceMode,
 					Type: addr.Resource.Resource.Type,
-					Name: fmt.Sprintf("%s_%d", addr.Resource.Resource.Name, idx),
 				},
-				Key: addr.Resource.Key,
 			},
 		}
-		ls := &Resource{Addr: resAddr}
-		ret[idx] = ls
 
-		_, val := iter.Element()
-		// we still need to generate the resource block even if the state is not given,
-		// so that the import block can reference it.
-		stateVal := cty.NilVal
-		if val.Type().HasAttribute("state") {
-			stateVal = val.GetAttr("state")
+		// If the list resource instance is keyed, the expansion counter is included in the address
+		// to ensure uniqueness across the entire configuration.
+		if addr.Resource.Key == addrs.NoKey {
+			resAddr.Resource.Resource.Name = fmt.Sprintf("%s_%d", addr.Resource.Resource.Name, idx)
+		} else {
+			resAddr.Resource.Resource.Name = fmt.Sprintf("%s_%d_%d", addr.Resource.Resource.Name, res.ExpansionEnum, idx)
 		}
-		content, gDiags := GenerateResourceContents(resAddr, schema, pc, stateVal)
+
+		content, gDiags := GenerateResourceContents(resAddr, schema, pc, res.Config, true)
 		if gDiags.HasErrors() {
 			diags = diags.Append(gDiags)
 			continue
 		}
-		ls.Body = content.Body
 
-		idVal := val.GetAttr("identity")
-		importContent, gDiags := generateImportBlock(resAddr, idSchema, pc, idVal)
+		resImport := ResourceImport{
+			Resource: Resource{
+				Addr: resAddr,
+				Body: content.Body,
+			},
+		}
+
+		importContent, gDiags := GenerateImportBlock(resAddr, idSchema, pc, res.Identity)
 		if gDiags.HasErrors() {
 			diags = diags.Append(gDiags)
 			continue
 		}
-		ls.Import = bytes.TrimSpace(hclwrite.Format([]byte(importContent)))
+
+		resImport.ImportBody = bytes.TrimSpace(hclwrite.Format(importContent.ImportBody))
+		ret.Imports = append(ret.Imports, resImport)
 	}
 
-	return &Resource{
-		Results: ret,
-		Addr:    addr,
-	}, diags
+	return ret, diags
 }
 
-func generateImportBlock(addr addrs.AbsResourceInstance, idSchema *configschema.Object, pc addrs.LocalProviderConfig, identity cty.Value) (string, tfdiags.Diagnostics) {
+func GenerateImportBlock(addr addrs.AbsResourceInstance, idSchema *configschema.Object, pc addrs.LocalProviderConfig, identity cty.Value) (ResourceImport, tfdiags.Diagnostics) {
 	var buf strings.Builder
 	var diags tfdiags.Diagnostics
 
@@ -174,12 +210,12 @@ func generateImportBlock(addr addrs.AbsResourceInstance, idSchema *configschema.
 	buf.WriteString(fmt.Sprintf("  to = %s\n", addr.String()))
 	buf.WriteString(fmt.Sprintf("  provider = %s\n", pc.StringCompact()))
 	buf.WriteString("  identity = {\n")
-	diags = diags.Append(writeConfigAttributesFromExisting(addr, &buf, identity, idSchema.Attributes, 2, allowAllAttributesProcessor))
+	diags = diags.Append(writeConfigAttributesFromExisting(addr, &buf, identity, idSchema.Attributes, 2))
 	buf.WriteString(strings.Repeat(" ", 2))
 	buf.WriteString("}\n}\n")
 
 	formatted := hclwrite.Format([]byte(buf.String()))
-	return string(formatted), diags
+	return ResourceImport{ImportBody: formatted}, diags
 }
 
 func writeConfigAttributes(addr addrs.AbsResourceInstance, buf *strings.Builder, attrs map[string]*configschema.Attribute, indent int) tfdiags.Diagnostics {
@@ -229,16 +265,7 @@ func writeConfigAttributes(addr addrs.AbsResourceInstance, buf *strings.Builder,
 	return diags
 }
 
-func optionalOrRequiredProcessor(attr *configschema.Attribute) bool {
-	// Exclude computed-only attributes
-	return attr.Optional || attr.Required
-}
-
-func allowAllAttributesProcessor(attr *configschema.Attribute) bool {
-	return true
-}
-
-func writeConfigAttributesFromExisting(addr addrs.AbsResourceInstance, buf *strings.Builder, stateVal cty.Value, attrs map[string]*configschema.Attribute, indent int, processAttr func(*configschema.Attribute) bool) tfdiags.Diagnostics {
+func writeConfigAttributesFromExisting(addr addrs.AbsResourceInstance, buf *strings.Builder, stateVal cty.Value, attrs map[string]*configschema.Attribute, indent int) tfdiags.Diagnostics {
 	var diags tfdiags.Diagnostics
 	if len(attrs) == 0 {
 		return diags
@@ -247,78 +274,77 @@ func writeConfigAttributesFromExisting(addr addrs.AbsResourceInstance, buf *stri
 	// Sort attribute names so the output will be consistent between runs.
 	for _, name := range slices.Sorted(maps.Keys(attrs)) {
 		attrS := attrs[name]
+
+		var val cty.Value
+		if !stateVal.IsNull() && stateVal.Type().HasAttribute(name) {
+			val = stateVal.GetAttr(name)
+		} else {
+			val = attrS.EmptyValue()
+		}
+
+		if attrS.Computed && val.IsNull() {
+			// Computed attributes should never be written in the config. These
+			// will be filtered out of the given cty value if they are not also
+			// optional, and we want to skip writing `null` in the config.
+			continue
+		}
+
+		if attrS.Deprecated {
+			// We also want to skip showing deprecated attributes as null in the HCL.
+			continue
+		}
+
 		if attrS.NestedType != nil {
 			writeConfigNestedTypeAttributeFromExisting(addr, buf, name, attrS, stateVal, indent)
 			continue
 		}
 
-		if processAttr != nil && processAttr(attrS) {
-			buf.WriteString(strings.Repeat(" ", indent))
-			buf.WriteString(fmt.Sprintf("%s = ", name))
+		buf.WriteString(strings.Repeat(" ", indent))
+		buf.WriteString(fmt.Sprintf("%s = ", name))
 
-			var val cty.Value
-			if !stateVal.IsNull() && stateVal.Type().HasAttribute(name) {
-				val = stateVal.GetAttr(name)
-			} else {
-				val = attrS.EmptyValue()
-			}
-			if val.Type() == cty.String {
-				// Before we inspect the string, take off any marks.
-				unmarked, marks := val.Unmark()
-
-				// SHAMELESS HACK: If we have "" for an optional value, assume
-				// it is actually null, due to the legacy SDK.
-				if !unmarked.IsNull() && attrS.Optional && len(unmarked.AsString()) == 0 {
-					unmarked = attrS.EmptyValue()
+		if attrS.Sensitive {
+			buf.WriteString("null # sensitive")
+		} else {
+			// If the value is a string storing a JSON value we want to represent it in a terraform native way
+			// and encapsulate it in `jsonencode` as it is the idiomatic representation
+			if !val.IsNull() && val.Type() == cty.String && json.Valid([]byte(val.AsString())) {
+				var ctyValue ctyjson.SimpleJSONValue
+				err := ctyValue.UnmarshalJSON([]byte(val.AsString()))
+				if err != nil {
+					diags = diags.Append(&hcl.Diagnostic{
+						Severity: hcl.DiagWarning,
+						Summary:  "Failed to parse JSON",
+						Detail:   fmt.Sprintf("Could not parse JSON value of attribute %s in %s when generating import configuration. The plan will likely report the missing attribute as being deleted. This is most likely a bug in Terraform, please report it.", name, addr),
+						Extra:    err,
+					})
+					continue
 				}
 
-				// Before we carry on, add the marks back.
-				val = unmarked.WithMarks(marks)
-			}
-			if attrS.Sensitive || val.IsMarked() {
-				buf.WriteString("null # sensitive")
-			} else {
-				// If the value is a string storing a JSON value we want to represent it in a terraform native way
-				// and encapsulate it in `jsonencode` as it is the idiomatic representation
-				if val.IsKnown() && !val.IsNull() && val.Type() == cty.String && json.Valid([]byte(val.AsString())) {
-					var ctyValue ctyjson.SimpleJSONValue
-					err := ctyValue.UnmarshalJSON([]byte(val.AsString()))
-					if err != nil {
-						diags = diags.Append(&hcl.Diagnostic{
-							Severity: hcl.DiagWarning,
-							Summary:  "Failed to parse JSON",
-							Detail:   fmt.Sprintf("Could not parse JSON value of attribute %s in %s when generating import configuration. The plan will likely report the missing attribute as being deleted. This is most likely a bug in Terraform, please report it.", name, addr),
-							Extra:    err,
-						})
-						continue
-					}
-
-					// Lone deserializable primitive types are valid json, but should be treated as strings
-					if ctyValue.Type().IsPrimitiveType() {
-						if d := writeTokens(val, buf); d != nil {
-							diags = diags.Append(d)
-							continue
-						}
-					} else {
-						buf.WriteString("jsonencode(")
-
-						if d := writeTokens(ctyValue.Value, buf); d != nil {
-							diags = diags.Append(d)
-							continue
-						}
-
-						buf.WriteString(")")
-					}
-				} else {
+				// Lone deserializable primitive types are valid json, but should be treated as strings
+				if ctyValue.Type().IsPrimitiveType() {
 					if d := writeTokens(val, buf); d != nil {
 						diags = diags.Append(d)
 						continue
 					}
+				} else {
+					buf.WriteString("jsonencode(")
+
+					if d := writeTokens(ctyValue.Value, buf); d != nil {
+						diags = diags.Append(d)
+						continue
+					}
+
+					buf.WriteString(")")
+				}
+			} else {
+				if d := writeTokens(val, buf); d != nil {
+					diags = diags.Append(d)
+					continue
 				}
 			}
-
-			buf.WriteString("\n")
 		}
+
+		buf.WriteString("\n")
 	}
 	return diags
 }
@@ -452,11 +478,10 @@ func writeConfigBlocksFromExisting(addr addrs.AbsResourceInstance, buf *strings.
 
 func writeConfigNestedTypeAttributeFromExisting(addr addrs.AbsResourceInstance, buf *strings.Builder, name string, schema *configschema.Attribute, stateVal cty.Value, indent int) tfdiags.Diagnostics {
 	var diags tfdiags.Diagnostics
-	processor := optionalOrRequiredProcessor
 
 	switch schema.NestedType.Nesting {
 	case configschema.NestingSingle:
-		if schema.Sensitive || stateVal.IsMarked() {
+		if schema.Sensitive {
 			buf.WriteString(strings.Repeat(" ", indent))
 			buf.WriteString(fmt.Sprintf("%s = {} # sensitive\n", name))
 			return diags
@@ -480,39 +505,35 @@ func writeConfigNestedTypeAttributeFromExisting(addr addrs.AbsResourceInstance, 
 
 		buf.WriteString(strings.Repeat(" ", indent))
 		buf.WriteString(fmt.Sprintf("%s = {\n", name))
-		diags = diags.Append(writeConfigAttributesFromExisting(addr, buf, nestedVal, schema.NestedType.Attributes, indent+2, processor))
+		diags = diags.Append(writeConfigAttributesFromExisting(addr, buf, nestedVal, schema.NestedType.Attributes, indent+2))
 		buf.WriteString("}\n")
 		return diags
 
 	case configschema.NestingList, configschema.NestingSet:
 
-		if schema.Sensitive || stateVal.IsMarked() {
+		if schema.Sensitive {
 			buf.WriteString(strings.Repeat(" ", indent))
 			buf.WriteString(fmt.Sprintf("%s = [] # sensitive\n", name))
 			return diags
 		}
 
-		listVals := ctyCollectionValues(stateVal.GetAttr(name))
-		if listVals == nil {
+		vals := stateVal.GetAttr(name)
+		if vals.IsNull() {
 			// There is a difference between an empty list and a null list
 			buf.WriteString(strings.Repeat(" ", indent))
 			buf.WriteString(fmt.Sprintf("%s = null\n", name))
 			return diags
 		}
 
+		listVals := vals.AsValueSlice()
+
 		buf.WriteString(strings.Repeat(" ", indent))
 		buf.WriteString(fmt.Sprintf("%s = [\n", name))
 		for i := range listVals {
 			buf.WriteString(strings.Repeat(" ", indent+2))
 
-			// The entire element is marked.
-			if listVals[i].IsMarked() {
-				buf.WriteString("{}, # sensitive\n")
-				continue
-			}
-
 			buf.WriteString("{\n")
-			diags = diags.Append(writeConfigAttributesFromExisting(addr, buf, listVals[i], schema.NestedType.Attributes, indent+4, processor))
+			diags = diags.Append(writeConfigAttributesFromExisting(addr, buf, listVals[i], schema.NestedType.Attributes, indent+4))
 			buf.WriteString(strings.Repeat(" ", indent+2))
 			buf.WriteString("},\n")
 		}
@@ -521,7 +542,7 @@ func writeConfigNestedTypeAttributeFromExisting(addr addrs.AbsResourceInstance, 
 		return diags
 
 	case configschema.NestingMap:
-		if schema.Sensitive || stateVal.IsMarked() {
+		if schema.Sensitive {
 			buf.WriteString(strings.Repeat(" ", indent))
 			buf.WriteString(fmt.Sprintf("%s = {} # sensitive\n", name))
 			return diags
@@ -543,14 +564,8 @@ func writeConfigNestedTypeAttributeFromExisting(addr addrs.AbsResourceInstance, 
 			buf.WriteString(strings.Repeat(" ", indent+2))
 			buf.WriteString(fmt.Sprintf("%s = {", hclEscapeString(key)))
 
-			// This entire value is marked
-			if vals[key].IsMarked() {
-				buf.WriteString("} # sensitive\n")
-				continue
-			}
-
 			buf.WriteString("\n")
-			diags = diags.Append(writeConfigAttributesFromExisting(addr, buf, vals[key], schema.NestedType.Attributes, indent+4, processor))
+			diags = diags.Append(writeConfigAttributesFromExisting(addr, buf, vals[key], schema.NestedType.Attributes, indent+4))
 			buf.WriteString(strings.Repeat(" ", indent+2))
 			buf.WriteString("}\n")
 		}
@@ -566,59 +581,37 @@ func writeConfigNestedTypeAttributeFromExisting(addr addrs.AbsResourceInstance, 
 
 func writeConfigNestedBlockFromExisting(addr addrs.AbsResourceInstance, buf *strings.Builder, name string, schema *configschema.NestedBlock, stateVal cty.Value, indent int) tfdiags.Diagnostics {
 	var diags tfdiags.Diagnostics
-	processAttr := optionalOrRequiredProcessor
+	if stateVal.IsNull() {
+		return diags
+	}
 
 	switch schema.Nesting {
 	case configschema.NestingSingle, configschema.NestingGroup:
-		if stateVal.IsNull() {
-			return diags
-		}
 		buf.WriteString(strings.Repeat(" ", indent))
 		buf.WriteString(fmt.Sprintf("%s {", name))
 
-		// If the entire value is marked, don't print any nested attributes
-		if stateVal.IsMarked() {
-			buf.WriteString("} # sensitive\n")
-			return diags
-		}
 		buf.WriteString("\n")
-		diags = diags.Append(writeConfigAttributesFromExisting(addr, buf, stateVal, schema.Attributes, indent+2, processAttr))
+		diags = diags.Append(writeConfigAttributesFromExisting(addr, buf, stateVal, schema.Attributes, indent+2))
 		diags = diags.Append(writeConfigBlocksFromExisting(addr, buf, stateVal, schema.BlockTypes, indent+2))
 		buf.WriteString("}\n")
 		return diags
 	case configschema.NestingList, configschema.NestingSet:
-		if stateVal.IsMarked() {
-			buf.WriteString(strings.Repeat(" ", indent))
-			buf.WriteString(fmt.Sprintf("%s {} # sensitive\n", name))
-			return diags
-		}
-		listVals := ctyCollectionValues(stateVal)
+		listVals := stateVal.AsValueSlice()
 		for i := range listVals {
 			buf.WriteString(strings.Repeat(" ", indent))
 			buf.WriteString(fmt.Sprintf("%s {\n", name))
-			diags = diags.Append(writeConfigAttributesFromExisting(addr, buf, listVals[i], schema.Attributes, indent+2, processAttr))
+			diags = diags.Append(writeConfigAttributesFromExisting(addr, buf, listVals[i], schema.Attributes, indent+2))
 			diags = diags.Append(writeConfigBlocksFromExisting(addr, buf, listVals[i], schema.BlockTypes, indent+2))
 			buf.WriteString("}\n")
 		}
 		return diags
 	case configschema.NestingMap:
-		// If the entire value is marked, don't print any nested attributes
-		if stateVal.IsMarked() {
-			buf.WriteString(fmt.Sprintf("%s {} # sensitive\n", name))
-			return diags
-		}
-
 		vals := stateVal.AsValueMap()
 		for _, key := range slices.Sorted(maps.Keys(vals)) {
 			buf.WriteString(strings.Repeat(" ", indent))
 			buf.WriteString(fmt.Sprintf("%s %q {", name, key))
-			// This entire map element is marked
-			if vals[key].IsMarked() {
-				buf.WriteString("} # sensitive\n")
-				return diags
-			}
 			buf.WriteString("\n")
-			diags = diags.Append(writeConfigAttributesFromExisting(addr, buf, vals[key], schema.Attributes, indent+2, processAttr))
+			diags = diags.Append(writeConfigAttributesFromExisting(addr, buf, vals[key], schema.Attributes, indent+2))
 			diags = diags.Append(writeConfigBlocksFromExisting(addr, buf, vals[key], schema.BlockTypes, indent+2))
 			buf.WriteString(strings.Repeat(" ", indent))
 			buf.WriteString("}\n")
@@ -652,43 +645,77 @@ func writeBlockTypeConstraint(buf *strings.Builder, schema *configschema.NestedB
 	}
 }
 
-// copied from command/format/diff
-func ctyCollectionValues(val cty.Value) []cty.Value {
-	if !val.IsKnown() || val.IsNull() {
-		return nil
-	}
-
-	var len int
-	if val.IsMarked() {
-		val, _ = val.Unmark()
-		len = val.LengthInt()
-	} else {
-		len = val.LengthInt()
-	}
-
-	ret := make([]cty.Value, 0, len)
-	for it := val.ElementIterator(); it.Next(); {
-		_, value := it.Element()
-		ret = append(ret, value)
-	}
-
-	return ret
-}
-
 // hclEscapeString formats the input string into a format that is safe for
 // rendering within HCL.
-//
-// Note, this function doesn't actually do a very good job of this currently. We
-// need to expose some internal functions from HCL in a future version and call
-// them from here. For now, just use "%q" formatting.
-//
-// Note, the similar function in jsonformat/computed/renderers/map.go is doing
-// something similar.
 func hclEscapeString(str string) string {
-	// TODO: Replace this with more complete HCL logic instead of the simple
-	// go workaround.
-	if !hclsyntax.ValidIdentifier(str) {
-		return fmt.Sprintf("%q", str)
+	if hclsyntax.ValidIdentifier(str) {
+		return str
 	}
-	return str
+	return string(hclwrite.TokensForValue(cty.StringVal(str)).Bytes())
+}
+
+// ExtractLegacyConfigFromState takes the state value of a resource, and filters the
+// value down to what would be acceptable as a resource configuration value.
+// This is used when the provider does not implement GenerateResourceConfig to
+// create a suitable value.
+func ExtractLegacyConfigFromState(schema *configschema.Block, state cty.Value) cty.Value {
+	config, _ := cty.Transform(state, func(path cty.Path, v cty.Value) (cty.Value, error) {
+		if v.IsNull() {
+			return v, nil
+		}
+
+		if len(path) == 0 {
+			return v, nil
+		}
+
+		ty := v.Type()
+		null := cty.NullVal(ty)
+
+		// find the attribute or block schema representing the value
+		attr := schema.AttributeByPath(path)
+		nestedBlock := schema.NestedBlockByPath(path)
+		switch {
+		case attr != nil:
+			// deprecated attributes
+			if attr.Deprecated {
+				return null, nil
+			}
+
+			// read-only attributes are not written in the configuration
+			if attr.Computed && !attr.Optional {
+				return null, nil
+			}
+
+			// The legacy SDK adds an Optional+Computed "id" attribute to the
+			// resource schema even if not defined in provider code.
+			// During validation, however, the presence of an extraneous "id"
+			// attribute in config will cause an error.
+			// Remove this attribute so we do not generate an "id" attribute
+			// where there is a risk that it is not in the real resource schema.
+			if path.Equals(cty.GetAttrPath("id")) && attr.Computed && attr.Optional {
+				return null, nil
+			}
+
+			// If we have "" for an optional value, assume it is actually null
+			// due to the legacy SDK.
+			if ty == cty.String {
+				if !v.IsNull() && attr.Optional && len(v.AsString()) == 0 {
+					return null, nil
+				}
+			}
+			return v, nil
+
+		case nestedBlock != nil:
+			if nestedBlock.Deprecated {
+				return null, nil
+			}
+		}
+
+		// We're only filtering out values which correspond to specific
+		// attributes or blocks from the schema, anything else is passed through
+		// as it will be a leaf value within a container.
+		return v, nil
+	})
+
+	return config
 }

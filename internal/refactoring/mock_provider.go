@@ -81,6 +81,10 @@ func (provider *mockProvider) ImportResourceState(providers.ImportResourceStateR
 	panic("not implemented in mock")
 }
 
+func (p *mockProvider) GenerateResourceConfig(r providers.GenerateResourceConfigRequest) (resp providers.GenerateResourceConfigResponse) {
+	panic("not implemented in mock")
+}
+
 func (provider *mockProvider) MoveResourceState(providers.MoveResourceStateRequest) providers.MoveResourceStateResponse {
 	if provider.moveResourceError != nil {
 		return providers.MoveResourceStateResponse{
@@ -130,6 +134,14 @@ func (provider *mockProvider) ConfigureStateStore(req providers.ConfigureStateSt
 	panic("not implemented in mock")
 }
 
+func (provider *mockProvider) ReadStateBytes(req providers.ReadStateBytesRequest) providers.ReadStateBytesResponse {
+	panic("not implemented in mock")
+}
+
+func (provider *mockProvider) WriteStateBytes(req providers.WriteStateBytesRequest) providers.WriteStateBytesResponse {
+	panic("not implemented in mock")
+}
+
 func (provider *mockProvider) GetStates(req providers.GetStatesRequest) providers.GetStatesResponse {
 	panic("not implemented in mock")
 }
@@ -138,11 +150,23 @@ func (provider *mockProvider) DeleteState(req providers.DeleteStateRequest) prov
 	panic("not implemented in mock")
 }
 
+func (provider *mockProvider) LockState(req providers.LockStateRequest) providers.LockStateResponse {
+	panic("not implemented in mock")
+}
+
+func (provider *mockProvider) UnlockState(req providers.UnlockStateRequest) providers.UnlockStateResponse {
+	panic("not implemented in mock")
+}
+
 func (provider *mockProvider) PlanAction(providers.PlanActionRequest) providers.PlanActionResponse {
 	panic("not implemented in mock")
 }
 
 func (provider *mockProvider) InvokeAction(_ providers.InvokeActionRequest) providers.InvokeActionResponse {
+	panic("not implemented in mock")
+}
+
+func (provider *mockProvider) ValidateActionConfig(_ providers.ValidateActionConfigRequest) providers.ValidateActionConfigResponse {
 	panic("not implemented in mock")
 }
 

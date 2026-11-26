@@ -1,4 +1,4 @@
-// Copyright (c) HashiCorp, Inc.
+// Copyright IBM Corp. 2014, 2026
 // SPDX-License-Identifier: BUSL-1.1
 
 package stackconfig
@@ -245,4 +245,16 @@ func (pr *ProviderRequirements) LocalNameForProvider(providerAddr addrs.Provider
 		}
 	}
 	return "", false
+}
+
+func (pr *ProviderRequirements) VersionConstraintsForProvider(providerAddr addrs.Provider) (constraints.IntersectionSpec, bool) {
+	if pr == nil {
+		return nil, false
+	}
+	for _, obj := range pr.Requirements {
+		if obj.Provider == providerAddr {
+			return obj.VersionConstraints, true
+		}
+	}
+	return nil, false
 }

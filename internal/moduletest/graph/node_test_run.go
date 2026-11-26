@@ -1,4 +1,4 @@
-// Copyright (c) HashiCorp, Inc.
+// Copyright IBM Corp. 2014, 2026
 // SPDX-License-Identifier: BUSL-1.1
 
 package graph
@@ -14,6 +14,7 @@ import (
 	"github.com/hashicorp/terraform/internal/configs"
 	"github.com/hashicorp/terraform/internal/logging"
 	"github.com/hashicorp/terraform/internal/moduletest"
+	"github.com/hashicorp/terraform/internal/moduletest/mocking"
 	"github.com/hashicorp/terraform/internal/providers"
 	"github.com/hashicorp/terraform/internal/terraform"
 	"github.com/hashicorp/terraform/internal/tfdiags"
@@ -23,6 +24,7 @@ var (
 	_ GraphNodeExecutable    = (*NodeTestRun)(nil)
 	_ GraphNodeReferenceable = (*NodeTestRun)(nil)
 	_ GraphNodeReferencer    = (*NodeTestRun)(nil)
+	_ RunNode                = (*NodeTestRun)(nil)
 )
 
 type NodeTestRun struct {
@@ -31,7 +33,7 @@ type NodeTestRun struct {
 	opts      *graphOptions
 }
 
-func (n *NodeTestRun) Run() *moduletest.Run {
+func (n *NodeTestRun) TestRun() *moduletest.Run {
 	return n.run
 }
 
@@ -48,7 +50,38 @@ func (n *NodeTestRun) Referenceable() addrs.Referenceable {
 }
 
 func (n *NodeTestRun) References() []*addrs.Reference {
-	references, _ := n.run.GetReferences()
+	references, _ := moduletest.GetRunReferences(n.run.Config)
+
+	for _, run := range n.priorRuns {
+		// we'll also draw an implicit reference to all prior runs to make sure
+		// they execute first
+		references = append(references, &addrs.Reference{
+			Subject:     run.Addr(),
+			SourceRange: tfdiags.SourceRangeFromHCL(n.run.Config.DeclRange),
+		})
+	}
+
+	for name, variable := range n.run.ModuleConfig.Module.Variables {
+
+		// because we also draw implicit references back to any variables
+		// defined in the test file with the same name as actual variables, then
+		// we'll count these as references as well.
+
+		if _, ok := n.run.Config.Variables[name]; ok {
+
+			// BUT, if the variable is defined within the list of variables
+			// within the run block then we don't want to draw an implicit
+			// reference as the data comes from that expression.
+
+			continue
+		}
+
+		references = append(references, &addrs.Reference{
+			Subject:     addrs.InputVariable{Name: name},
+			SourceRange: tfdiags.SourceRangeFromHCL(variable.DeclRange),
+		})
+	}
+
 	return references
 }
 
@@ -96,7 +129,7 @@ func (n *NodeTestRun) Execute(evalCtx *EvalContext) {
 	// Before the terraform operation is started, the operation updates the
 	// waiter with the cleanup context on cancellation, as well as the
 	// progress status.
-	waiter := NewOperationWaiter(nil, evalCtx, n, moduletest.Running, startTime.UnixMilli())
+	waiter := NewOperationWaiter(nil, evalCtx, file, run, moduletest.Running, startTime.UnixMilli())
 	cancelled := waiter.Run(func() {
 		defer logging.PanicHandler()
 		n.execute(evalCtx, waiter)
@@ -117,12 +150,8 @@ func (n *NodeTestRun) Execute(evalCtx *EvalContext) {
 func (n *NodeTestRun) execute(ctx *EvalContext, waiter *operationWaiter) {
 	file, run := n.File(), n.run
 	ctx.Renderer().Run(run, file, moduletest.Starting, 0)
-	if run.Config.ConfigUnderTest != nil && run.GetStateKey() == moduletest.MainStateIdentifier {
-		// This is bad, and should not happen because the state key is derived from the custom module source.
-		panic(fmt.Sprintf("TestFileRunner: custom module %s has the same key as main state", file.Name))
-	}
 
-	providers, mocks, providerDiags := n.getProviders(ctx)
+	providers, mocks, providerDiags := getProviders(ctx, file.Config, run.Config, run.ModuleConfig)
 	if !ctx.ProvidersCompleted(providers) {
 		run.Status = moduletest.Skip
 		return
@@ -134,12 +163,30 @@ func (n *NodeTestRun) execute(ctx *EvalContext, waiter *operationWaiter) {
 		return
 	}
 
+	// Evaluate the override blocks for this test run.
+	// We use a context that only contains functions, and thus references are currently
+	// not supported in the override/mock blocks.
+	hclCtx, diags := ctx.HclContext(nil)
+	if diags != nil {
+		run.Status = moduletest.Error
+		run.Diagnostics = run.Diagnostics.Append(diags)
+		return
+	}
+
+	overrides, diags := mocking.PackageOverrides(hclCtx, run.Config, file.Config, mocks)
+	if diags != nil {
+		run.Status = moduletest.Error
+		run.Diagnostics = run.Diagnostics.Append(diags)
+		return
+	}
+	ctx.SetOverrides(n.run, overrides)
+
 	n.testValidate(providers, waiter)
 	if run.Diagnostics.HasErrors() {
 		return
 	}
 
-	variables, variableDiags := n.GetVariables(ctx, true)
+	variables, variableDiags := GetVariables(ctx, run.Config, run.ModuleConfig, true)
 	run.Diagnostics = run.Diagnostics.Append(variableDiags)
 	if variableDiags.HasErrors() {
 		run.Status = moduletest.Error
@@ -147,9 +194,9 @@ func (n *NodeTestRun) execute(ctx *EvalContext, waiter *operationWaiter) {
 	}
 
 	if run.Config.Command == configs.PlanTestCommand {
-		n.testPlan(ctx, variables, providers, mocks, waiter)
+		n.testPlan(ctx, variables, providers, waiter)
 	} else {
-		n.testApply(ctx, variables, providers, mocks, waiter)
+		n.testApply(ctx, variables, providers, waiter)
 	}
 }
 
@@ -166,7 +213,9 @@ func (n *NodeTestRun) testValidate(providers map[addrs.RootProviderConfig]provid
 	}
 	waiter.update(tfCtx, moduletest.Running, nil)
 	validateDiags := tfCtx.Validate(config, &terraform.ValidateOpts{
-		ExternalProviders: providers,
+		ExternalProviders:          providers,
+		AllowRootEphemeralOutputs:  true,
+		AllowRootDeprecatedOutputs: true,
 	})
 	run.Diagnostics = run.Diagnostics.Append(validateDiags)
 	if validateDiags.HasErrors() {
@@ -175,19 +224,17 @@ func (n *NodeTestRun) testValidate(providers map[addrs.RootProviderConfig]provid
 	}
 }
 
-func (n *NodeTestRun) getProviders(ctx *EvalContext) (map[addrs.RootProviderConfig]providers.Interface, map[addrs.RootProviderConfig]*configs.MockData, tfdiags.Diagnostics) {
-	run := n.run
-
+func getProviders(ctx *EvalContext, file *configs.TestFile, run *configs.TestRun, module *configs.Config) (map[addrs.RootProviderConfig]providers.Interface, map[addrs.RootProviderConfig]*configs.MockData, tfdiags.Diagnostics) {
 	var diags tfdiags.Diagnostics
 
-	if len(run.Config.Providers) > 0 {
+	if len(run.Providers) > 0 {
 		// Then we'll only provide the specific providers asked for by the run
 		// block.
 
-		providers := make(map[addrs.RootProviderConfig]providers.Interface, len(run.Config.Providers))
+		providers := make(map[addrs.RootProviderConfig]providers.Interface, len(run.Providers))
 		mocks := make(map[addrs.RootProviderConfig]*configs.MockData)
 
-		for _, ref := range run.Config.Providers {
+		for _, ref := range run.Providers {
 
 			testAddr := addrs.RootProviderConfig{
 				Provider: ctx.ProviderForConfigAddr(ref.InParent.Addr()),
@@ -195,7 +242,7 @@ func (n *NodeTestRun) getProviders(ctx *EvalContext) (map[addrs.RootProviderConf
 			}
 
 			moduleAddr := addrs.RootProviderConfig{
-				Provider: run.ModuleConfig.ProviderForConfigAddr(ref.InChild.Addr()),
+				Provider: module.ProviderForConfigAddr(ref.InChild.Addr()),
 				Alias:    ref.InChild.Alias,
 			}
 
@@ -212,7 +259,7 @@ func (n *NodeTestRun) getProviders(ctx *EvalContext) (map[addrs.RootProviderConf
 			if provider, ok := ctx.GetProvider(testAddr); ok {
 				providers[moduleAddr] = provider
 
-				config := n.File().Config.Providers[ref.InParent.String()]
+				config := file.Providers[ref.InParent.String()]
 				if config.Mock {
 					mocks[moduleAddr] = config.MockData
 				}
@@ -235,7 +282,7 @@ func (n *NodeTestRun) getProviders(ctx *EvalContext) (map[addrs.RootProviderConf
 		providers := make(map[addrs.RootProviderConfig]providers.Interface)
 		mocks := make(map[addrs.RootProviderConfig]*configs.MockData)
 
-		for addr := range requiredProviders(run.ModuleConfig) {
+		for addr := range requiredProviders(module) {
 			if provider, ok := ctx.GetProvider(addr); ok {
 				providers[addr] = provider
 
@@ -243,7 +290,7 @@ func (n *NodeTestRun) getProviders(ctx *EvalContext) (map[addrs.RootProviderConf
 				if len(addr.Alias) > 0 {
 					local = fmt.Sprintf("%s.%s", local, addr.Alias)
 				}
-				config := n.File().Config.Providers[local]
+				config := file.Providers[local]
 				if config.Mock {
 					mocks[addr] = config.MockData
 				}

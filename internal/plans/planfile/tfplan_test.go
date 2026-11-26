@@ -1,4 +1,4 @@
-// Copyright (c) HashiCorp, Inc.
+// Copyright IBM Corp. 2014, 2026
 // SPDX-License-Identifier: BUSL-1.1
 
 package planfile
@@ -15,12 +15,46 @@ import (
 	"github.com/hashicorp/terraform/internal/addrs"
 	"github.com/hashicorp/terraform/internal/checks"
 	"github.com/hashicorp/terraform/internal/collections"
+	"github.com/hashicorp/terraform/internal/configs"
 	"github.com/hashicorp/terraform/internal/configs/configschema"
 	"github.com/hashicorp/terraform/internal/lang/globalref"
 	"github.com/hashicorp/terraform/internal/plans"
 	"github.com/hashicorp/terraform/internal/providers"
 	"github.com/hashicorp/terraform/internal/states"
 )
+
+func TestActionProtoRoundTrip_forgetThenCreate(t *testing.T) {
+	before, err := plans.NewDynamicValue(cty.StringVal("before"), cty.String)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := plans.NewDynamicValue(cty.StringVal("after"), cty.String)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := changeToTfplan(&plans.ChangeSrc{
+		Action: plans.ForgetThenCreate,
+		Before: before,
+		After:  after,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := changeFromTfplan(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Action != plans.ForgetThenCreate {
+		t.Fatalf("wrong action after round trip: got %s, want %s", got.Action, plans.ForgetThenCreate)
+	}
+	if !bytes.Equal(got.Before, before) {
+		t.Fatalf("wrong before value after round trip")
+	}
+	if !bytes.Equal(got.After, after) {
+		t.Fatalf("wrong after value after round trip")
+	}
+}
 
 // TestTFPlanRoundTrip writes a plan to a planfile, reads the contents of the planfile,
 // and asserts that the read data matches the written data.
@@ -38,14 +72,16 @@ func TestTFPlanRoundTrip(t *testing.T) {
 			plan: func() *plans.Plan {
 				rawPlan := examplePlanForTest(t)
 				// remove backend data from example plan
-				rawPlan.Backend = plans.Backend{}
+				rawPlan.Backend = nil
+
+				// add state store instead
 				ver, err := version.NewVersion("9.9.9")
 				if err != nil {
 					t.Fatalf("error encountered during test setup: %s", err)
 				}
 
 				// add state store instead
-				rawPlan.StateStore = plans.StateStore{
+				rawPlan.StateStore = &plans.StateStore{
 					Type: "foo_bar",
 					Provider: &plans.Provider{
 						Version: ver,
@@ -54,7 +90,13 @@ func TestTFPlanRoundTrip(t *testing.T) {
 							Namespace: "foobar",
 							Type:      "foo",
 						},
+						// Imagining a provider that has nothing in its schema
+						Config: mustNewDynamicValue(
+							cty.EmptyObjectVal,
+							cty.Object(nil),
+						),
 					},
+					// Imagining a state store with a field called `foo` in its schema
 					Config: mustNewDynamicValue(
 						cty.ObjectVal(map[string]cty.Value{
 							"foo": cty.StringVal("bar"),
@@ -109,8 +151,7 @@ func Test_writeTfplan_validation(t *testing.T) {
 			plan: func() *plans.Plan {
 				rawPlan := examplePlanForTest(t)
 				// remove backend from example plan
-				rawPlan.Backend.Type = ""
-				rawPlan.Backend.Config = nil
+				rawPlan.Backend = nil
 				return rawPlan
 			}(),
 			wantWriteErrMsg: "plan does not have a backend or state_store configuration",
@@ -125,7 +166,7 @@ func Test_writeTfplan_validation(t *testing.T) {
 				if err != nil {
 					t.Fatalf("error encountered during test setup: %s", err)
 				}
-				rawPlan.StateStore = plans.StateStore{
+				rawPlan.StateStore = &plans.StateStore{
 					Type: "foo_bar",
 					Provider: &plans.Provider{
 						Version: ver,
@@ -134,6 +175,14 @@ func Test_writeTfplan_validation(t *testing.T) {
 							Namespace: "foobar",
 							Type:      "foo",
 						},
+						Config: mustNewDynamicValue(
+							cty.ObjectVal(map[string]cty.Value{
+								"foo": cty.StringVal("bar"),
+							}),
+							cty.Object(map[string]cty.Type{
+								"foo": cty.String,
+							}),
+						),
 					},
 					Config: mustNewDynamicValue(
 						cty.ObjectVal(map[string]cty.Value{
@@ -175,6 +224,11 @@ func examplePlanForTest(t *testing.T) *plans.Plan {
 	})
 	applyTimeVariables := collections.NewSetCmp[string]()
 	applyTimeVariables.Add("bar")
+
+	provider := addrs.AbsProviderConfig{
+		Provider: addrs.NewDefaultProvider("test"),
+		Module:   addrs.RootModule,
+	}
 
 	return &plans.Plan{
 		Applyable: true,
@@ -224,10 +278,7 @@ func examplePlanForTest(t *testing.T) *plans.Plan {
 						Type: "test_thing",
 						Name: "woot",
 					}.Instance(addrs.NoKey).Absolute(addrs.RootModuleInstance),
-					ProviderAddr: addrs.AbsProviderConfig{
-						Provider: addrs.NewDefaultProvider("test"),
-						Module:   addrs.RootModule,
-					},
+					ProviderAddr: provider,
 					ChangeSrc: plans.ChangeSrc{
 						Action: plans.DeleteThenCreate,
 						Before: mustNewDynamicValue(cty.ObjectVal(map[string]cty.Value{
@@ -286,10 +337,7 @@ func examplePlanForTest(t *testing.T) *plans.Plan {
 						Type: "test_thing",
 						Name: "importing",
 					}.Instance(addrs.IntKey(1)).Absolute(addrs.RootModuleInstance),
-					ProviderAddr: addrs.AbsProviderConfig{
-						Provider: addrs.NewDefaultProvider("test"),
-						Module:   addrs.RootModule,
-					},
+					ProviderAddr: provider,
 					ChangeSrc: plans.ChangeSrc{
 						Action: plans.NoOp,
 						Before: mustNewDynamicValue(cty.ObjectVal(map[string]cty.Value{
@@ -301,6 +349,57 @@ func examplePlanForTest(t *testing.T) *plans.Plan {
 						Importing:       &plans.ImportingSrc{ID: "testing"},
 						GeneratedConfig: "resource \\\"test_thing\\\" \\\"importing\\\" {}",
 					},
+				},
+			},
+			ActionInvocations: []*plans.ActionInvocationInstanceSrc{
+				{
+					Addr:         addrs.Action{Type: "example", Name: "foo"}.Instance(addrs.NoKey).Absolute(addrs.RootModuleInstance),
+					ProviderAddr: provider,
+					ActionTrigger: &plans.ResourceActionTrigger{
+						ActionTriggerEvent:      configs.BeforeCreate,
+						ActionTriggerBlockIndex: 2,
+						ActionsListIndex:        0,
+						TriggeringResourceAddr: addrs.Resource{
+							Mode: addrs.ManagedResourceMode,
+							Type: "test_thing",
+							Name: "woot",
+						}.Instance(addrs.IntKey(0)).Absolute(addrs.RootModuleInstance),
+					},
+				},
+				{
+					Addr:         addrs.Action{Type: "example", Name: "bar"}.Instance(addrs.NoKey).Absolute(addrs.RootModuleInstance),
+					ProviderAddr: provider,
+					ActionTrigger: &plans.ResourceActionTrigger{
+						ActionTriggerEvent:      configs.BeforeCreate,
+						ActionTriggerBlockIndex: 2,
+						ActionsListIndex:        1,
+						TriggeringResourceAddr: addrs.Resource{
+							Mode: addrs.ManagedResourceMode,
+							Type: "test_thing",
+							Name: "woot",
+						}.Instance(addrs.IntKey(0)).Absolute(addrs.RootModuleInstance),
+					},
+					ConfigValue: mustNewDynamicValue(cty.ObjectVal(map[string]cty.Value{
+						"id": cty.StringVal("testing"),
+					}), objTy),
+				},
+				{
+					Addr:         addrs.Action{Type: "example", Name: "baz"}.Instance(addrs.NoKey).Absolute(addrs.RootModuleInstance),
+					ProviderAddr: provider,
+					ActionTrigger: &plans.ResourceActionTrigger{
+						ActionTriggerEvent:      configs.BeforeCreate,
+						ActionTriggerBlockIndex: 2,
+						ActionsListIndex:        1,
+						TriggeringResourceAddr: addrs.Resource{
+							Mode: addrs.ManagedResourceMode,
+							Type: "test_thing",
+							Name: "woot",
+						}.Instance(addrs.IntKey(0)).Absolute(addrs.RootModuleInstance),
+					},
+					ConfigValue: mustNewDynamicValue(cty.ObjectVal(map[string]cty.Value{
+						"id": cty.StringVal("secret"),
+					}), objTy),
+					SensitiveConfigPaths: []cty.Path{cty.GetAttrPath("id")},
 				},
 			},
 		},
@@ -316,10 +415,7 @@ func examplePlanForTest(t *testing.T) *plans.Plan {
 					Type: "test_thing",
 					Name: "woot",
 				}.Instance(addrs.NoKey).Absolute(addrs.RootModuleInstance),
-				ProviderAddr: addrs.AbsProviderConfig{
-					Provider: addrs.NewDefaultProvider("test"),
-					Module:   addrs.RootModule,
-				},
+				ProviderAddr: provider,
 				ChangeSrc: plans.ChangeSrc{
 					Action: plans.DeleteThenCreate,
 					Before: mustNewDynamicValue(cty.ObjectVal(map[string]cty.Value{
@@ -350,10 +446,7 @@ func examplePlanForTest(t *testing.T) *plans.Plan {
 						Type: "test_thing",
 						Name: "woot",
 					}.Instance(addrs.WildcardKey).Absolute(addrs.RootModuleInstance),
-					ProviderAddr: addrs.AbsProviderConfig{
-						Provider: addrs.NewDefaultProvider("test"),
-						Module:   addrs.RootModule,
-					},
+					ProviderAddr: provider,
 					ChangeSrc: plans.ChangeSrc{
 						Action: plans.Create,
 						After: mustNewDynamicValue(cty.ObjectVal(map[string]cty.Value{
@@ -379,10 +472,7 @@ func examplePlanForTest(t *testing.T) *plans.Plan {
 							InstanceKey: addrs.WildcardKey,
 						},
 					}),
-					ProviderAddr: addrs.AbsProviderConfig{
-						Provider: addrs.NewDefaultProvider("test"),
-						Module:   addrs.RootModule,
-					},
+					ProviderAddr: provider,
 					ChangeSrc: plans.ChangeSrc{
 						Action: plans.Create,
 						After: mustNewDynamicValue(cty.ObjectVal(map[string]cty.Value{
@@ -393,6 +483,30 @@ func examplePlanForTest(t *testing.T) *plans.Plan {
 							}),
 						}), objTy),
 					},
+				},
+			},
+		},
+		DeferredActionInvocations: []*plans.DeferredActionInvocationSrc{
+			{
+				DeferredReason: providers.DeferredReasonDeferredPrereq,
+				ActionInvocationInstanceSrc: &plans.ActionInvocationInstanceSrc{
+					Addr: addrs.Action{Type: "test_action", Name: "example"}.Absolute(addrs.RootModuleInstance).Instance(addrs.NoKey),
+					ActionTrigger: &plans.ResourceActionTrigger{
+						TriggeringResourceAddr: addrs.Resource{
+							Mode: addrs.ManagedResourceMode,
+							Type: "test_thing",
+							Name: "woot",
+						}.Instance(addrs.IntKey(0)).Absolute(addrs.RootModuleInstance),
+						ActionTriggerBlockIndex: 1,
+						ActionsListIndex:        2,
+						ActionTriggerEvent:      configs.AfterCreate,
+					},
+					ProviderAddr: provider,
+					ConfigValue: mustNewDynamicValue(cty.ObjectVal(map[string]cty.Value{
+						"attr": cty.StringVal("value"),
+					}), cty.Object(map[string]cty.Type{
+						"attr": cty.String,
+					})),
 				},
 			},
 		},
@@ -452,14 +566,10 @@ func examplePlanForTest(t *testing.T) *plans.Plan {
 				),
 			),
 		},
-		TargetAddrs: []addrs.Targetable{
-			addrs.Resource{
-				Mode: addrs.ManagedResourceMode,
-				Type: "test_thing",
-				Name: "woot",
-			}.Absolute(addrs.RootModuleInstance),
+		TargetAddrs: []addrs.TargetPattern{
+			mustParseTargetPattern("test_thing.woot"),
 		},
-		Backend: plans.Backend{
+		Backend: &plans.Backend{
 			Type: "local",
 			Config: mustNewDynamicValue(
 				cty.ObjectVal(map[string]cty.Value{
@@ -497,6 +607,14 @@ func mustNewDynamicValueStr(val string) plans.DynamicValue {
 		panic(err)
 	}
 	return ret
+}
+
+func mustParseTargetPattern(str string) addrs.TargetPattern {
+	target, diags := addrs.ParseTargetStr(str)
+	if diags.HasErrors() {
+		panic(diags.Err())
+	}
+	return target
 }
 
 // TestTFPlanRoundTripDestroy ensures that encoding and decoding null values for
@@ -556,14 +674,10 @@ func TestTFPlanRoundTripDestroy(t *testing.T) {
 			},
 		},
 		DriftedResources: []*plans.ResourceInstanceChangeSrc{},
-		TargetAddrs: []addrs.Targetable{
-			addrs.Resource{
-				Mode: addrs.ManagedResourceMode,
-				Type: "test_thing",
-				Name: "woot",
-			}.Absolute(addrs.RootModuleInstance),
+		TargetAddrs: []addrs.TargetPattern{
+			mustParseTargetPattern("test_thing.woot"),
 		},
-		Backend: plans.Backend{
+		Backend: &plans.Backend{
 			Type: "local",
 			Config: mustNewDynamicValue(
 				cty.ObjectVal(map[string]cty.Value{

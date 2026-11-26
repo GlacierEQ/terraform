@@ -1,4 +1,4 @@
-// Copyright (c) HashiCorp, Inc.
+// Copyright IBM Corp. 2014, 2026
 // SPDX-License-Identifier: BUSL-1.1
 
 package views
@@ -16,7 +16,10 @@ import (
 	"github.com/hashicorp/terraform/internal/addrs"
 	"github.com/hashicorp/terraform/internal/command/format"
 	"github.com/hashicorp/terraform/internal/command/views/json"
+	"github.com/hashicorp/terraform/internal/configs/configschema"
+	"github.com/hashicorp/terraform/internal/genconfig"
 	"github.com/hashicorp/terraform/internal/plans"
+	"github.com/hashicorp/terraform/internal/policy"
 	"github.com/hashicorp/terraform/internal/terraform"
 )
 
@@ -45,6 +48,11 @@ type jsonHook struct {
 	timeAfter func(time.Duration) <-chan time.Time
 
 	periodicUiTimer time.Duration
+}
+
+func (h *jsonHook) PolicyResult(addr string, resp policy.EvaluationResponse) (terraform.HookAction, error) {
+	h.view.PolicyResult(addr, resp)
+	return terraform.HookActionContinue, nil
 }
 
 var _ terraform.Hook = (*jsonHook)(nil)
@@ -233,29 +241,30 @@ func (h *jsonHook) PostEphemeralOp(id terraform.HookResourceIdentity, action pla
 	return terraform.HookActionContinue, nil
 }
 
-func (h *jsonHook) PreListQuery(id terraform.HookResourceIdentity, input_config cty.Value) (terraform.HookAction, error) {
+func (h *jsonHook) PreListQuery(id terraform.HookResourceIdentity, input_config cty.Value, configSchema *configschema.Block) (terraform.HookAction, error) {
 	addr := id.Addr
 	h.view.log.Info(
 		fmt.Sprintf("%s: Starting query...", addr.String()),
 		"type", json.MessageListStart,
-		json.MessageListStart, json.NewQueryStart(addr, input_config),
+		json.MessageListStart, json.NewQueryStart(addr, input_config, configSchema),
 	)
 
 	return terraform.HookActionContinue, nil
 }
 
-func (h *jsonHook) PostListQuery(id terraform.HookResourceIdentity, results plans.QueryResults) (terraform.HookAction, error) {
+func (h *jsonHook) PostListQuery(id terraform.HookResourceIdentity, results plans.QueryResults, identityVersion int64) (terraform.HookAction, error) {
 	addr := id.Addr
 	data := results.Value.GetAttr("data")
 	iter := data.ElementIterator()
 	for idx := 0; iter.Next(); idx++ {
 		_, value := iter.Element()
 
-		generated := results.Generated
-		if generated != nil {
-			generated = generated.Results[idx]
+		var generated *genconfig.ResourceImport
+		if len(results.Generated.Imports) > 0 {
+			generated = &results.Generated.Imports[idx]
 		}
-		result := json.NewQueryResult(addr, value, generated)
+
+		result := json.NewQueryResult(addr, value, identityVersion, generated)
 
 		h.view.log.Info(
 			fmt.Sprintf("%s: Result found", addr.String()),
@@ -263,6 +272,12 @@ func (h *jsonHook) PostListQuery(id terraform.HookResourceIdentity, results plan
 			json.MessageListResourceFound, result,
 		)
 	}
+
+	h.view.log.Info(
+		fmt.Sprintf("%s: List complete", addr.String()),
+		"type", json.MessageListComplete,
+		json.MessageListComplete, json.NewQueryComplete(addr, data.LengthInt()),
+	)
 	return terraform.HookActionContinue, nil
 }
 

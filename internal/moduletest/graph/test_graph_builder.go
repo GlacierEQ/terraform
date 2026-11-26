@@ -1,4 +1,4 @@
-// Copyright (c) HashiCorp, Inc.
+// Copyright IBM Corp. 2014, 2026
 // SPDX-License-Identifier: BUSL-1.1
 
 package graph
@@ -26,6 +26,7 @@ type TestGraphBuilder struct {
 	Config      *configs.Config
 	File        *moduletest.File
 	ContextOpts *terraform.ContextOpts
+	CommandMode moduletest.CommandMode
 }
 
 type graphOptions struct {
@@ -49,17 +50,17 @@ func (b *TestGraphBuilder) Steps() []terraform.GraphTransformer {
 		ContextOpts: b.ContextOpts,
 	}
 	steps := []terraform.GraphTransformer{
-		&TestRunTransformer{opts},
+		&TestRunTransformer{opts: opts, mode: b.CommandMode},
 		&TestVariablesTransformer{File: b.File},
 		terraform.DynamicTransformer(validateRunConfigs),
 		terraform.DynamicTransformer(func(g *terraform.Graph) error {
-			cleanup := &TeardownSubgraph{opts: opts, parent: g}
+			cleanup := &TeardownSubgraph{opts: opts, runGraph: g, mode: b.CommandMode}
 			g.Add(cleanup)
 
 			// ensure that the teardown node runs after all the run nodes
 			for v := range dag.ExcludeSeq[*TeardownSubgraph](g.VerticesSeq()) {
-				if g.UpEdges(v).Len() == 0 {
-					g.Connect(dag.BasicEdge(cleanup, v))
+				if g.EdgesTo(v).Len() == 0 {
+					g.Connect(cleanup, v)
 				}
 			}
 
@@ -70,7 +71,6 @@ func (b *TestGraphBuilder) Steps() []terraform.GraphTransformer {
 			File:      b.File,
 			Providers: opts.ContextOpts.Providers,
 		},
-		&EvalContextTransformer{File: b.File},
 		&ReferenceTransformer{},
 		&CloseTestGraphTransformer{},
 		&terraform.TransitiveReductionTransformer{},
@@ -90,16 +90,6 @@ func validateRunConfigs(g *terraform.Graph) error {
 	return nil
 }
 
-// dynamicNode is a helper node which can be added to the graph to execute
-// a dynamic function at some desired point in the graph.
-type dynamicNode struct {
-	eval func(*EvalContext)
-}
-
-func (n *dynamicNode) Execute(evalCtx *EvalContext) {
-	n.eval(evalCtx)
-}
-
 func Walk(g *terraform.Graph, ctx *EvalContext) tfdiags.Diagnostics {
 	walkFn := func(v dag.Vertex) tfdiags.Diagnostics {
 		if ctx.Cancelled() {
@@ -116,17 +106,17 @@ func Walk(g *terraform.Graph, ctx *EvalContext) tfdiags.Diagnostics {
 		// separately in the case of a panic.
 		defer logging.PanicHandler()
 
-		log.Printf("[TRACE] vertex %q: starting visit (%T)", dag.VertexName(v), v)
+		log.Printf("[TRACE] vertex %q: starting visit (%T)", v.Name(), v)
 
 		defer func() {
 			if r := recover(); r != nil {
 				// If the walkFn panics, we get confusing logs about how the
 				// visit was complete. To stop this, we'll catch the panic log
 				// that the vertex panicked without finishing and re-panic.
-				log.Printf("[ERROR] vertex %q panicked", dag.VertexName(v))
+				log.Printf("[ERROR] vertex %q panicked", v.Name())
 				panic(r) // re-panic
 			}
-			log.Printf("[TRACE] vertex %q: visit complete", dag.VertexName(v))
+			log.Printf("[TRACE] vertex %q: visit complete", v.Name())
 		}()
 
 		// expandable nodes are not executed, but they are walked and

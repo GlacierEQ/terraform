@@ -1,9 +1,9 @@
-// Copyright (c) HashiCorp, Inc.
+// Copyright IBM Corp. 2014, 2026
 // SPDX-License-Identifier: MPL-2.0
 
-// Terraform Plugin RPC protocol version 6.10
+// Terraform Plugin RPC protocol version 6.11
 //
-// This file defines version 6.10 of the RPC protocol. To implement a plugin
+// This file defines version 6.11 of the RPC protocol. To implement a plugin
 // against this protocol, copy this definition into your own codebase and
 // use protoc to generate stubs for your target language.
 //
@@ -146,47 +146,7 @@ message ResourceIdentityData {
 
 // ActionSchema defines the schema for an action that can be invoked by Terraform.
 message ActionSchema {
-    message LinkedResource {
-        string type_name = 1;
-        // description is a human-readable description of the role of the linked resource.
-        // For lifecycle actions this is most likely just the resource being acted upon.
-        // For linked actions where multiple resources are linked, this description should
-        // help the user understand what the resource is used for.
-        string description = 2;
-    }
-
-    // An Unlinked action is an action that is not linked to any resources. It may contain
-    // references to resources but it can not change the resource state of any resource.
-    message Unlinked {}
-    
-    // A Lifecycle action is an action that is linked to a resources lifecycle. It runs as part of 
-    // the lifecycle and may change the resource state of the resource it is linked to to a degree. 
-    // It can only affect computed attributes of the resource it is linked to.
-    message Lifecycle {
-        // ExecutionOrder defines if the action should be executed before or after the resource,
-        // in whose lifecycle the action runs, applies
-        enum ExecutionOrder {
-            INVALID = 0;
-            BEFORE = 1;
-            AFTER = 2;
-        }
-
-        ExecutionOrder executes = 1; 
-        LinkedResource linked_resource = 2;
-    }
-    
-    // A linked action can be linked to multiple resources and can change the resource state of those resources. It can not be run as part of plan and apply.
-    message Linked {
-        repeated LinkedResource linked_resources = 1;
-    }
-
     Schema schema = 1; // of the action itself
-
-    oneof type {
-        Unlinked unlinked = 2;
-        Lifecycle lifecycle = 3;
-        Linked linked = 4;
-    }
 }
 
 // Schema is the configuration schema for a Resource or Provider.
@@ -198,6 +158,8 @@ message Schema {
         string description = 4;
         StringKind description_kind = 5;
         bool deprecated = 6;
+        string deprecation_message = 7;
+        bool computed = 8;
     }
 
     message Attribute {
@@ -212,6 +174,7 @@ message Schema {
         StringKind description_kind = 8;
         bool deprecated = 9;
         bool write_only = 11;
+        string deprecation_message = 12;
     }
 
     message NestedBlock {
@@ -332,6 +295,10 @@ message ServerCapabilities {
     // The move_resource_state capability signals that a provider supports the
     // MoveResourceState RPC.
     bool move_resource_state = 3;
+
+    // The generate_resource_config capability signals that a provider supports
+    // GenerateResourceConfig.
+    bool generate_resource_config = 4;
 }
 
 // ClientCapabilities allows Terraform to publish information regarding
@@ -346,6 +313,18 @@ message ClientCapabilities {
     // The write_only_attributes_allowed capability signals that the client
     // is able to handle write_only attributes for managed resources.
     bool write_only_attributes_allowed = 2;
+
+    // store_planned_private indicates that the client will store the private data
+    // returned with an initial plan, and send it back to the provider as
+    // PlannedPrivate data in a subsequent plan request.
+    bool store_planned_private = 3;
+
+    // computed_blocks_allowed indicates that the client can handle optionally
+    // computed nested block values in resources. Because older versions of
+    // Terraform without this capability will ignore the computed flag in the
+    // schema, it is up to the provider to return an appropriate diagnostic when
+    // a resource requiring the computed behavior is used.
+    bool computed_blocks_allowed = 4;
 }
 
 // Deferred is a message that indicates that change is deferred for a reason.
@@ -403,6 +382,7 @@ service Provider {
     rpc ImportResourceState(ImportResourceState.Request) returns (ImportResourceState.Response);
     rpc MoveResourceState(MoveResourceState.Request) returns (MoveResourceState.Response);
     rpc ReadDataSource(ReadDataSource.Request) returns (ReadDataSource.Response);
+    rpc GenerateResourceConfig(GenerateResourceConfig.Request) returns (GenerateResourceConfig.Response);
 
     //////// Ephemeral Resource Lifecycle
     rpc ValidateEphemeralResourceConfig(ValidateEphemeralResourceConfig.Request) returns (ValidateEphemeralResourceConfig.Response);
@@ -425,6 +405,16 @@ service Provider {
     // ConfigureStateStore configures the state store, such as S3 connection in the context of already configured provider
     rpc ConfigureStateStore(ConfigureStateStore.Request) returns (ConfigureStateStore.Response);
 
+    // ReadStateBytes streams byte chunks of a given state file from a state store
+    rpc ReadStateBytes(ReadStateBytes.Request) returns (stream ReadStateBytes.Response);
+    // WriteStateBytes streams byte chunks of a given state file into a state store
+    rpc WriteStateBytes(stream WriteStateBytes.RequestChunk) returns (WriteStateBytes.Response);
+
+    // LockState locks a given state (i.e. CE workspace)
+    rpc LockState(LockState.Request) returns (LockState.Response);
+    // UnlockState unlocks a given state (i.e. CE workspace)
+    rpc UnlockState(UnlockState.Request) returns (UnlockState.Response);
+
     // GetStates returns a list of all states (i.e. CE workspaces) managed by a given state store
     rpc GetStates(GetStates.Request) returns (GetStates.Response);
     // DeleteState instructs a given state store to delete a specific state (i.e. a CE workspace)
@@ -433,6 +423,7 @@ service Provider {
     //////// Actions
     rpc PlanAction(PlanAction.Request) returns (PlanAction.Response);
     rpc InvokeAction(InvokeAction.Request) returns (stream InvokeAction.Event);
+    rpc ValidateActionConfig(ValidateActionConfig.Request) returns (ValidateActionConfig.Response);
 
     //////// Graceful Shutdown
     rpc StopProvider(StopProvider.Request) returns (StopProvider.Response);
@@ -665,6 +656,7 @@ message PlanResourceChange {
         DynamicValue provider_meta = 6;
         ClientCapabilities client_capabilities = 7;
         ResourceIdentityData prior_identity = 8;
+        bytes planned_private = 9;
     }
 
     message Response {
@@ -747,6 +739,19 @@ message ImportResourceState {
         // deferred is set if the provider is deferring the change. If set the caller
         // needs to handle the deferral.
         Deferred deferred = 3;
+    }
+}
+
+message GenerateResourceConfig {
+    message Request {
+        string type_name = 1;
+        DynamicValue state = 2;
+    }
+
+    message Response {
+        // config is the provided state modified such that it represents a valid resource configuration value.
+        DynamicValue config = 1;
+        repeated Diagnostic diagnostics = 2;
     }
 }
 
@@ -917,7 +922,6 @@ message ValidateListResourceConfig {
     }
 }
 
-
 message ValidateStateStore {
     message Request {
         string type_name = 1;
@@ -932,6 +936,83 @@ message ConfigureStateStore {
     message Request {
         string type_name = 1;
         DynamicValue config = 2;
+        StateStoreClientCapabilities capabilities = 3;
+    }
+    message Response {
+        repeated Diagnostic diagnostics = 1;
+        StateStoreServerCapabilities capabilities = 2;
+    }
+}
+
+message StateStoreClientCapabilities {
+    int64 chunk_size = 1; // suggested chunk size by Core
+}
+
+message StateStoreServerCapabilities {
+    int64 chunk_size = 1; // chosen chunk size by plugin
+}
+
+message ReadStateBytes {
+    message Request {
+        string type_name = 1;
+        string state_id = 2;
+    }
+    message Response {
+        bytes bytes = 1;
+        // total_length is the overall size of all of the state byte chunks that will be received
+        int64 total_length = 2;
+        StateRange range = 3;
+        repeated Diagnostic diagnostics = 4;
+    }
+}
+
+message WriteStateBytes {
+    message RequestChunk {
+        // meta is sent with the first chunk only
+        optional RequestChunkMeta meta = 1;
+
+        bytes bytes = 2;
+        // total_length is the overall size of all of the state byte chunks that will be sent.
+        int64 total_length = 3;
+        StateRange range = 4;
+    }
+    message Response {
+        repeated Diagnostic diagnostics = 1;
+    }
+}
+
+message RequestChunkMeta {
+    string type_name = 1;
+    string state_id = 2;
+}
+
+message StateRange {
+    // start is the starting byte index for a chunk of state byte data.
+    // This index is in relation to the entire byte array that will be sent or received.
+    int64 start = 1;
+    // end is the ending byte index for a chunk of state byte data.
+    // This index is in relation to the entire byte array that will be sent or received.
+    int64 end = 2;
+}
+
+message LockState {
+    message Request {
+        string type_name = 1;
+        string state_id = 2;
+        // operation represents an ongoing operation due to which lock is held (e.g. refresh, plan, apply)
+        string operation = 3;
+    }
+    message Response {
+        string lock_id = 1;
+        repeated Diagnostic diagnostics = 2;
+    }
+}
+
+message UnlockState {
+    message Request {
+        string type_name = 1;
+        string state_id = 2;
+        string lock_id = 3;
     }
     message Response {
         repeated Diagnostic diagnostics = 1;
@@ -960,53 +1041,27 @@ message DeleteState {
 
 message PlanAction {
     message Request {
-        message LinkedResource {
-            // prior_state is the state of the linked resource before the action is planned.
-            DynamicValue prior_state = 1; 
-            // planned_state describes the value the linked resource has been last planned with.
-            // This could also be the output of a predecessor action.
-            DynamicValue planned_state = 2;
-            DynamicValue config = 3;
-            ResourceIdentityData prior_identity = 4;
-        }
         string action_type = 1;
-        // linked resources, this should match the order the resources are specified in the schema.
-        repeated LinkedResource linked_resources = 2;
         // config of the action, based on the schema of the actual action
-        DynamicValue config = 6;
+        DynamicValue config = 2;
         // metadata
-        ClientCapabilities client_capabilities = 8;
+        ClientCapabilities client_capabilities = 3;
     }
 
     message Response {
-        message LinkedResource {
-            DynamicValue planned_state = 1;
-            ResourceIdentityData planned_identity = 2;
-        }
-        // planned changes to the linked resources in the order they are specified in the schema.
-        repeated LinkedResource linked_resources = 1;
-        repeated Diagnostic diagnostics = 2;
+        repeated Diagnostic diagnostics = 1;
         // metadata
-        Deferred deferred = 3;
+        Deferred deferred = 2;
     }
 }
 
 message InvokeAction {
     message Request {
-        message LinkedResource {
-            DynamicValue prior_state = 1; 
-            // planned_state describes the value the linked resource has been last planned 
-            // with. This could also be the output of a predecessor action.
-            DynamicValue planned_state = 2;
-            DynamicValue config = 3;
-            ResourceIdentityData planned_identity = 4;
-        }
-
         string action_type = 1;
-        // linked resources, matching the order they are specified in the schema
-        repeated LinkedResource linked_resources = 2;
         // response from the plan
-        DynamicValue config = 3;
+        DynamicValue config = 2;
+        // metadata
+        ClientCapabilities client_capabilities = 3;
     }
 
     message Event {
@@ -1016,15 +1071,7 @@ message InvokeAction {
       }
 
       message Completed {
-        message LinkedResource {
-            DynamicValue new_state = 1;
-            ResourceIdentityData new_identity = 2;
-            // Can only be set if error diagnostics are present. 
-            bool requires_replace = 3;
-        }
-        // linked resources, matching the order they are specified in the schema
-        repeated LinkedResource linked_resources = 1;
-        repeated Diagnostic diagnostics = 3;
+        repeated Diagnostic diagnostics = 1;
     }
 
     oneof type {
@@ -1032,4 +1079,14 @@ message InvokeAction {
       Completed completed = 2;
     }
   }
+}
+
+message ValidateActionConfig {
+    message Request {
+        string type_name = 1;
+        DynamicValue config = 2;
+    }
+    message Response {
+        repeated Diagnostic diagnostics = 1;
+    }
 }

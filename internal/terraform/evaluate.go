@@ -1,4 +1,4 @@
-// Copyright (c) HashiCorp, Inc.
+// Copyright IBM Corp. 2014, 2026
 // SPDX-License-Identifier: BUSL-1.1
 
 package terraform
@@ -13,6 +13,7 @@ import (
 
 	"github.com/hashicorp/terraform/internal/addrs"
 	"github.com/hashicorp/terraform/internal/configs"
+	"github.com/hashicorp/terraform/internal/deprecation"
 	"github.com/hashicorp/terraform/internal/didyoumean"
 	"github.com/hashicorp/terraform/internal/instances"
 	"github.com/hashicorp/terraform/internal/lang"
@@ -92,15 +93,16 @@ type Evaluator struct {
 // address.
 func (e *Evaluator) Scope(data lang.Data, self addrs.Referenceable, source addrs.Referenceable, extFuncs lang.ExternalFuncs) *lang.Scope {
 	return &lang.Scope{
-		Data:            data,
-		ParseRef:        addrs.ParseRef,
-		SelfAddr:        self,
-		SourceAddr:      source,
-		PureOnly:        e.Operation != walkApply && e.Operation != walkDestroy && e.Operation != walkEval,
-		BaseDir:         ".", // Always current working directory for now.
-		PlanTimestamp:   e.PlanTimestamp,
-		ExternalFuncs:   extFuncs,
-		FunctionResults: e.FunctionResults,
+		Data:                           data,
+		ParseRef:                       addrs.ParseRef,
+		SelfAddr:                       self,
+		SourceAddr:                     source,
+		PureOnly:                       e.Operation != walkApply && e.Operation != walkDestroy && e.Operation != walkEval,
+		BaseDir:                        ".", // Always current working directory for now.
+		PlanTimestamp:                  e.PlanTimestamp,
+		ExternalFuncs:                  extFuncs,
+		FunctionResults:                e.FunctionResults,
+		IgnoreUnknownProviderFunctions: e.Operation == walkInit,
 	}
 }
 
@@ -165,6 +167,10 @@ var _ lang.Data = (*evaluationStateData)(nil)
 // the evaluator embedded in this data object, using this data object's
 // static module path.
 func (d *evaluationStateData) StaticValidateReferences(refs []*addrs.Reference, self addrs.Referenceable, source addrs.Referenceable) tfdiags.Diagnostics {
+	if d.Operation == walkInit {
+		// Skip static validation during init walks
+		return tfdiags.Diagnostics{}
+	}
 	return d.Evaluator.StaticValidateReferences(refs, d.ModulePath.Module(), self, source)
 }
 
@@ -173,6 +179,12 @@ func (d *evaluationStateData) GetCountAttr(addr addrs.CountAttr, rng tfdiags.Sou
 	switch addr.Name {
 
 	case "index":
+		if d.Operation == walkInit {
+			// During init walks we don't have any state or prior knowledge
+			// about resources, so we just return unknown.
+			return cty.DynamicVal, diags
+		}
+
 		idxVal := d.InstanceKeyData.CountIndex
 		if idxVal == cty.NilVal {
 			diags = diags.Append(&hcl.Diagnostic{
@@ -222,6 +234,12 @@ func (d *evaluationStateData) GetForEachAttr(addr addrs.ForEachAttr, rng tfdiags
 			Detail:   fmt.Sprintf(`The "each" object does not have an attribute named %q. The supported attributes are each.key and each.value, the current key and value pair of the "for_each" attribute set.`, addr.Name),
 			Subject:  rng.ToHCL().Ptr(),
 		})
+		return cty.DynamicVal, diags
+	}
+
+	if d.Operation == walkInit {
+		// During init walks we don't have any state or prior knowledge
+		// about resources, so we just return unknown.
 		return cty.DynamicVal, diags
 	}
 
@@ -284,7 +302,7 @@ func (d *evaluationStateData) GetInputVariable(addr addrs.InputVariable, rng tfd
 	// that are disabled, etc. Terraform's static validation leans towards
 	// being liberal in what it accepts because the subsequent plan walk has
 	// more information available and so can be more conservative.
-	if d.Operation == walkValidate {
+	if d.Operation == walkValidate || (d.Operation == walkInit && !config.Const) {
 		// We should still capture the statically-configured marks during
 		// the validate walk.
 		ret := cty.UnknownVal(config.Type)
@@ -297,7 +315,18 @@ func (d *evaluationStateData) GetInputVariable(addr addrs.InputVariable, rng tfd
 		return ret, diags
 	}
 
-	val := d.Evaluator.NamedValues.GetInputVariableValue(d.ModulePath.InputVariable(addr.Name))
+	var val cty.Value
+	if target := d.ModulePath.InputVariable(addr.Name); !d.Evaluator.NamedValues.HasInputVariableValue(target) {
+		val = cty.DynamicVal
+		diags = diags.Append(&hcl.Diagnostic{
+			Severity: hcl.DiagError,
+			Summary:  "Reference to uninitialized variable",
+			Detail:   fmt.Sprintf("The variable %s was not processed by the most recent operation, this likely means the previous operation either failed or was incomplete due to targeting.", addr),
+			Subject:  rng.ToHCL().Ptr(),
+		})
+	} else {
+		val = d.Evaluator.NamedValues.GetInputVariableValue(target)
+	}
 
 	// Mark if sensitive and/or ephemeral
 	if config.Sensitive {
@@ -342,8 +371,17 @@ func (d *evaluationStateData) GetLocalValue(addr addrs.LocalValue, rng tfdiags.S
 		return cty.DynamicVal, diags
 	}
 
-	val := d.Evaluator.NamedValues.GetLocalValue(addr.Absolute(d.ModulePath))
-	return val, diags
+	target := addr.Absolute(d.ModulePath)
+	if !d.Evaluator.NamedValues.HasLocalValue(target) {
+		return cty.DynamicVal, diags.Append(&hcl.Diagnostic{
+			Severity: hcl.DiagError,
+			Summary:  "Reference to uninitialized local value",
+			Detail:   fmt.Sprintf("The local value %s was not processed by the most recent operation, this likely means the previous operation either failed or was incomplete due to targeting.", addr),
+			Subject:  rng.ToHCL().Ptr(),
+		})
+	}
+
+	return d.Evaluator.NamedValues.GetLocalValue(target), diags
 }
 
 func (d *evaluationStateData) GetModule(addr addrs.ModuleCall, rng tfdiags.SourceRange) (cty.Value, tfdiags.Diagnostics) {
@@ -366,6 +404,12 @@ func (d *evaluationStateData) GetModule(addr addrs.ModuleCall, rng tfdiags.Sourc
 		return cty.DynamicVal, diags
 	}
 
+	if d.Operation == walkInit {
+		// During init walks we don't have any state or prior knowledge
+		// about resources, so we just return unknown.
+		return cty.DynamicVal, diags
+	}
+
 	// We'll consult the configuration to see what output names we are
 	// expecting, so we can ensure the resulting object is of the expected
 	// type even if our data is incomplete for some reason.
@@ -377,23 +421,80 @@ func (d *evaluationStateData) GetModule(addr addrs.ModuleCall, rng tfdiags.Sourc
 	}
 	outputConfigs := moduleConfig.Module.Outputs
 
-	// We don't do instance expansion during validation, and so we need to
-	// return an unknown value. Technically we should always return
-	// cty.DynamicVal here because the final value during plan will always
-	// be an object or tuple type with unpredictable attributes/elements,
-	// but because we never actually carry values forward from validation to
-	// planning we lie a little here and return unknown list and map types,
-	// just to give us more opportunities to catch author mistakes during
-	// validation.
-	//
-	// This means that in practice any expression that refers to a module
-	// call must be written to be valid for either a collection type or
-	// structural type of similar kind, so that it can be considered as
-	// valid during both the validate and plan walks.
-	if d.Operation == walkValidate {
+	// typeDefined tracks if a module has defined any output type at all. We can
+	// use this as a flag to abandon some subtly incorrect legacy behavior.
+	// Start false because any TypeSet will flip the flag to true
+	typeDefined := false
+
+	// noDynamicTypes indicates that the module fully defines all output types,
+	// and they themselves contain no dynamic types. This allows us to create
+	// more precise unknowns for outputs, and use lists and maps when
+	// applicable.
+	// Start true because any dynamic type will flip the flag to false.
+	noDynamicTypes := true
+
+	for _, out := range outputConfigs {
+		typeDefined = typeDefined || out.TypeSet
+		noDynamicTypes = noDynamicTypes && !out.ConstraintType.HasDynamicTypes()
+	}
+
+	// build up the type of the configured module output object
+	atys := make(map[string]cty.Type, len(outputConfigs))
+	// and create a single unknown instance value for validation
+	as := make(map[string]cty.Value, len(outputConfigs))
+	for name, c := range outputConfigs {
+		// atys is used to create the module object type for expanded modules
+		atys[name] = c.ConstraintType
+
+		// the unknown val can be used when we return a single module
+		// instance with unknown outputs
+		val := cty.UnknownVal(c.ConstraintType)
+		if c.DeprecatedSet {
+			val = val.Mark(marks.NewDeprecation(c.Deprecated, absAddr.Output(name).ConfigOutputValue().ForDisplay()))
+		}
+		as[name] = val
+	}
+	instTy := cty.Object(atys)
+
+	if d.Operation == walkValidate && typeDefined {
+		switch {
+		case callConfig.Count != nil && noDynamicTypes:
+			return cty.UnknownVal(cty.List(instTy)), diags
+		case callConfig.ForEach != nil && noDynamicTypes:
+			return cty.UnknownVal(cty.Map(instTy)), diags
+		case callConfig.Count != nil || callConfig.ForEach != nil:
+			return cty.DynamicVal, diags
+		default:
+			val := cty.ObjectVal(as)
+			return val, diags
+		}
+	} else if d.Operation == walkValidate {
+		// the legacy behavior here is slightly wrong, but we're going to
+		// preserve it for now when modules don't define any typed output. The
+		// fact that we are returning a list or map is incorrect when the types
+		// are unknown, because the known values we get later are going to be
+		// tuples and objects. This usually doesn't present a problem, but it is
+		// possible to write complex expressions where it can only pass during
+		// one of validation or planning because the types will cause a mismatch
+		// in the other case.
+		// This means that in practice any expression that refers to a module
+		// call must be written to be valid for either a collection type or
+		// structural type of similar kind, so that it can be considered as
+		// valid during both the validate and plan walks.
+
+		// In case of non-expanded module calls we return a known object with unknown values
+		// In case of an expanded module call we return unknown list/map
+		// This means deprecation can only for non-expanded modules be detected during validate
+		// since we don't want false positives. The plan walk will give definitive warnings.
 		atys := make(map[string]cty.Type, len(outputConfigs))
-		for name := range outputConfigs {
+		as := make(map[string]cty.Value, len(outputConfigs))
+		for name, c := range outputConfigs {
 			atys[name] = cty.DynamicPseudoType // output values are dynamically-typed
+			val := cty.UnknownVal(cty.DynamicPseudoType)
+			if c.DeprecatedSet {
+				val = val.Mark(marks.NewDeprecation(c.Deprecated, absAddr.Output(name).ConfigOutputValue().ForDisplay()))
+			}
+			as[name] = val
 		}
 		instTy := cty.Object(atys)
 
@@ -403,7 +504,8 @@ func (d *evaluationStateData) GetModule(addr addrs.ModuleCall, rng tfdiags.Sourc
 		case callConfig.ForEach != nil:
 			return cty.UnknownVal(cty.Map(instTy)), diags
 		default:
-			return cty.UnknownVal(instTy), diags
+			val := cty.ObjectVal(as)
+			return val, diags
 		}
 	}
 
@@ -433,21 +535,24 @@ func (d *evaluationStateData) GetModule(addr addrs.ModuleCall, rng tfdiags.Sourc
 		for name, cfg := range outputConfigs {
 			outputAddr := moduleInstAddr.OutputValue(name)
 
-			// Although we do typically expect the graph dependencies to
-			// ensure that values get registered before they are needed,
-			// we track depedencies with specific output values where
-			// possible, instead of with entire module calls, and so
-			// in this specific case it's valid for some of this call's
-			// output values to not be known yet, with the graph builder
-			// being responsible for making sure that no expression
-			// in the configuration can actually observe that.
+			// Although we do typically expect the graph dependencies to ensure
+			// that values get registered before they are needed, we track
+			// dependencies with specific output values where possible, instead
+			// of with entire module calls, and so in this specific case it's
+			// valid for some of this call's output values to not be known yet,
+			// with the graph builder being responsible for making sure that no
+			// expression in the configuration can actually observe that.
 			if !namedVals.HasOutputValue(outputAddr) {
-				attrs[name] = cty.DynamicVal
+				attrs[name] = cty.UnknownVal(cfg.ConstraintType)
 				continue
 			}
 			outputVal := namedVals.GetOutputValue(outputAddr)
 			if cfg.Sensitive {
 				outputVal = outputVal.Mark(marks.Sensitive)
+			}
+
+			if cfg.DeprecatedSet {
+				outputVal = outputVal.Mark(marks.NewDeprecation(cfg.Deprecated, moduleInstAddr.OutputValue(name).ConfigOutputValue().ForDisplay()))
 			}
 			attrs[name] = outputVal
 		}
@@ -477,7 +582,14 @@ func (d *evaluationStateData) GetModule(addr addrs.ModuleCall, rng tfdiags.Sourc
 			elems = append(elems, instVal)
 			diags = diags.Append(moreDiags)
 		}
-		return cty.TupleVal(elems), diags
+		switch {
+		case noDynamicTypes && len(elems) == 0:
+			return cty.ListValEmpty(instTy), diags
+		case noDynamicTypes:
+			return cty.ListVal(elems), diags
+		default:
+			return cty.TupleVal(elems), diags
+		}
 
 	case addrs.StringKeyType:
 		attrs := make(map[string]cty.Value, len(instKeys))
@@ -486,7 +598,15 @@ func (d *evaluationStateData) GetModule(addr addrs.ModuleCall, rng tfdiags.Sourc
 			attrs[string(instKey.(addrs.StringKey))] = instVal
 			diags = diags.Append(moreDiags)
 		}
-		return cty.ObjectVal(attrs), diags
+
+		switch {
+		case noDynamicTypes && len(attrs) == 0:
+			return cty.MapValEmpty(instTy), diags
+		case noDynamicTypes:
+			return cty.MapVal(attrs), diags
+		default:
+			return cty.ObjectVal(attrs), diags
+		}
 
 	default:
 		diags = diags.Append(&hcl.Diagnostic{
@@ -525,6 +645,11 @@ func (d *evaluationStateData) GetResource(addr addrs.Resource, rng tfdiags.Sourc
 		return cty.DynamicVal, diags
 	}
 
+	if d.Operation == walkInit {
+		// During init walks we don't have any state or prior knowledge
+		// about resources, so we just return unknown.
+		return cty.DynamicVal, diags
+	}
 	// Much of this function was written before we had factored out the handling
 	// of instance keys into the separate instance expander model, and so it
 	// does a bunch of instance-related work itself below.
@@ -539,8 +664,28 @@ func (d *evaluationStateData) GetResource(addr addrs.Resource, rng tfdiags.Sourc
 	// TODO: When deferred actions are more stable and robust in stacks, it
 	// would be nice to rework this function to rely on the ResourceInstanceKeys
 	// result for _all_ of its work, rather than continuing to duplicate a bunch
-	// of the logic we've tried to encapsulate over ther already.
+	// of the logic we've tried to encapsulate over there already.
 	if d.Operation == walkPlan || d.Operation == walkApply {
+		if !d.Evaluator.Instances.ResourceInstanceExpanded(addr.Absolute(moduleAddr)) {
+			// Then we've asked for a resource that hasn't been evaluated yet.
+			// This means that either something has gone wrong in the graph or
+			// the console or test command has an errored plan and is attempting
+			// to load an invalid resource from it.
+
+			unknownVal := cty.DynamicVal
+
+			// If an ephemeral resource is deferred we need to mark the returned unknown value as ephemeral
+			if addr.Mode == addrs.EphemeralResourceMode {
+				unknownVal = unknownVal.Mark(marks.Ephemeral)
+			}
+			return unknownVal, diags.Append(&hcl.Diagnostic{
+				Severity: hcl.DiagError,
+				Summary:  "Reference to uninitialized resource",
+				Detail:   fmt.Sprintf("The resource %s was not processed by the most recent operation, this likely means the previous operation either failed or was incomplete due to targeting.", addr),
+				Subject:  rng.ToHCL().Ptr(),
+			})
+		}
+
 		if _, _, hasUnknownKeys := d.Evaluator.Instances.ResourceInstanceKeys(addr.Absolute(moduleAddr)); hasUnknownKeys {
 			// There really isn't anything interesting we can do in this situation,
 			// because it means we have an unknown for_each/count, in which case
@@ -587,67 +732,15 @@ func (d *evaluationStateData) GetResource(addr addrs.Resource, rng tfdiags.Sourc
 		// resource has (using d.Evaluator.Instances.ResourceInstanceKeys) and
 		// then retrieving the value for each instance to assemble into the
 		// result, using some per-resource-mode logic maintained elsewhere.
-		return d.getEphemeralResource(addr, rng)
+		val, epehemeralDiags := d.getEphemeralResource(addr, rng)
+		diags = diags.Append(epehemeralDiags)
+		return deprecation.MarkDeprecatedValues(val, schema.Body, addr.Absolute(d.ModulePath).String()), diags
 	case addrs.ListResourceMode:
-		return d.getListResource(config, rng)
+		val, listDiags := d.getListResource(config, rng)
+		diags = diags.Append(listDiags)
+		return deprecation.MarkDeprecatedValues(val, schema.Body, addr.Absolute(d.ModulePath).String()), diags
 	default:
 		// continue with the rest of the function
-	}
-
-	rs := d.Evaluator.State.Resource(addr.Absolute(d.ModulePath))
-
-	if rs == nil {
-		switch d.Operation {
-		case walkPlan, walkApply:
-			// During plan and apply as we evaluate each removed instance they
-			// are removed from the working state. Since we know there are no
-			// instances, return an empty container of the expected type.
-			switch {
-			case config.Count != nil:
-				return cty.EmptyTupleVal, diags
-			case config.ForEach != nil:
-				return cty.EmptyObjectVal, diags
-			default:
-				// While we can reference an expanded resource with 0
-				// instances, we cannot reference instances that do not exist.
-				// Due to the fact that we may have direct references to
-				// instances that may end up in a root output during destroy
-				// (since a planned destroy cannot yet remove root outputs), we
-				// need to return a dynamic value here to allow evaluation to
-				// continue.
-				log.Printf("[ERROR] unknown instance %q referenced during %s", addr.Absolute(d.ModulePath), d.Operation)
-				return cty.DynamicVal, diags
-			}
-
-		case walkImport:
-			// Import does not yet plan resource changes, so new resources from
-			// config are not going to be found here. Once walkImport fully
-			// plans resources, this case should not longer be needed.
-			// In the single instance case, we can return a typed unknown value
-			// for the instance to better satisfy other expressions using the
-			// value. This of course will not help if statically known
-			// attributes are expected to be known elsewhere, but reduces the
-			// number of problematic configs for now.
-			// Unlike in plan and apply above we can't be sure the count or
-			// for_each instances are empty, so we return a DynamicVal. We
-			// don't really have a good value to return otherwise -- empty
-			// values will fail for direct index expressions, and unknown
-			// Lists and Maps could fail in some type unifications.
-			switch {
-			case config.Count != nil:
-				return cty.DynamicVal, diags
-			case config.ForEach != nil:
-				return cty.DynamicVal, diags
-			default:
-				return cty.UnknownVal(ty), diags
-			}
-
-		default:
-			// We should only end up here during the validate walk (or
-			// console/eval), since later walks should have at least partial
-			// states populated for all resources in the configuration.
-			return cty.DynamicVal, diags
-		}
 	}
 
 	// Now, we're going to build up a value that represents the resource
@@ -671,70 +764,169 @@ func (d *evaluationStateData) GetResource(addr addrs.Resource, rng tfdiags.Sourc
 		instChanges.Put(ch.Addr, ch)
 	}
 
+	rs := d.Evaluator.State.Resource(addr.Absolute(d.ModulePath))
 	// Decode all instances in the current state
 	pendingDestroy := d.Operation == walkDestroy
-	for key, is := range rs.Instances {
-		if _, ok := instances[key]; ok {
-			// Then we've already loaded this instance from the deferrals so
-			// we'll just ignore it being in state.
-			continue
-		}
-		// Otherwise, we'll load the instance from state.
-
-		if is == nil || is.Current == nil {
-			// Assume we're dealing with an instance that hasn't been created yet.
-			instances[key] = cty.UnknownVal(ty)
-			continue
-		}
-
-		instAddr := addr.Instance(key).Absolute(d.ModulePath)
-		change := instChanges.Get(instAddr)
-		if change != nil {
-			// Don't take any resources that are yet to be deleted into account.
-			// If the referenced resource is CreateBeforeDestroy, then orphaned
-			// instances will be in the state, as they are not destroyed until
-			// after their dependants are updated.
-			if change.Action == plans.Delete {
-				if !pendingDestroy {
-					continue
-				}
-			}
-		}
-
-		// Planned resources are temporarily stored in state with empty values,
-		// and need to be replaced by the planned value here.
-		if is.Current.Status == states.ObjectPlanned {
-			if change == nil {
-				// FIXME: This is usually an unfortunate case where we need to
-				// lookup an individual instance referenced via "self" for
-				// postconditions which we know exists, but because evaluation
-				// must always get the resource in aggregate some instance
-				// changes may not yet be registered.
-				instances[key] = cty.DynamicVal
-				// log the problem for debugging, since it may be a legitimate error we can't catch
-				log.Printf("[WARN] instance %s is marked as having a change pending but that change is not recorded in the plan", instAddr)
+	if rs != nil {
+		for key, is := range rs.Instances {
+			if _, ok := instances[key]; ok {
+				// Then we've already loaded this instance from the deferrals so
+				// we'll just ignore it being in state.
 				continue
 			}
-			instances[key] = change.After
-			continue
+			// Otherwise, we'll load the instance from state.
+
+			if is == nil || is.Current == nil {
+				// Assume we're dealing with an instance that hasn't been created yet.
+				instances[key] = cty.UnknownVal(ty)
+				continue
+			}
+
+			instAddr := addr.Instance(key).Absolute(d.ModulePath)
+			change := instChanges.Get(instAddr)
+			if change != nil {
+				// Don't take any resources that are yet to be deleted into account.
+				// If the referenced resource is CreateBeforeDestroy, then orphaned
+				// instances will be in the state, as they are not destroyed until
+				// after their dependants are updated.
+				if change.Action == plans.Delete {
+					if !pendingDestroy {
+						continue
+					}
+				}
+			}
+
+			// Planned resources are temporarily stored in state with empty values,
+			// and need to be replaced by the planned value here.
+			if is.Current.Status == states.ObjectPlanned {
+				if change == nil {
+					// FIXME: This is usually an unfortunate case where we need to
+					// lookup an individual instance referenced via "self" for
+					// postconditions which we know exists, but because evaluation
+					// must always get the resource in aggregate some instance
+					// changes may not yet be registered.
+					instances[key] = cty.DynamicVal
+					// log the problem for debugging, since it may be a legitimate error we can't catch
+					log.Printf("[WARN] instance %s is marked as having a change pending but that change is not recorded in the plan", instAddr)
+					continue
+				}
+				instances[key] = change.After
+				continue
+			}
+
+			ios, err := is.Current.Decode(schema)
+			if err != nil {
+				// This shouldn't happen, since by the time we get here we
+				// should have upgraded the state data already.
+				diags = diags.Append(&hcl.Diagnostic{
+					Severity: hcl.DiagError,
+					Summary:  "Invalid resource instance data in state",
+					Detail:   fmt.Sprintf("Instance %s data could not be decoded from the state: %s.", instAddr, err),
+					Subject:  &config.DeclRange,
+				})
+				continue
+			}
+
+			val := ios.Value
+
+			instances[key] = val
 		}
+	}
 
-		ios, err := is.Current.Decode(schema)
-		if err != nil {
-			// This shouldn't happen, since by the time we get here we
-			// should have upgraded the state data already.
-			diags = diags.Append(&hcl.Diagnostic{
-				Severity: hcl.DiagError,
-				Summary:  "Invalid resource instance data in state",
-				Detail:   fmt.Sprintf("Instance %s data could not be decoded from the state: %s.", instAddr, err),
-				Subject:  &config.DeclRange,
-			})
-			continue
+	// Instances that the expander knows about but which are present in neither
+	// the working state nor the planned changes were not processed by this
+	// operation. In practice this happens when using -target: a resource in a
+	// module instance that wasn't targeted still has its expansion evaluated,
+	// but its instances are pruned from the graph and so never planned. Any
+	// expression that references such a resource (for example a module input
+	// in the non-targeted module instance) would otherwise see an empty
+	// collection and fail with a spurious "Invalid index" error.
+	//
+	// To avoid that, we represent these missing-but-expected instances as
+	// unknown values, matching how a single-instance resource is already
+	// handled below. We deliberately skip instances that have a pending change
+	// or are still recorded in state, so we don't interfere with the removal
+	// of instances during destroy.
+	if d.Operation == walkPlan || d.Operation == walkApply {
+		keyType, knownKeys, unknownKeys := d.Evaluator.Instances.ResourceInstanceKeys(addr.Absolute(d.ModulePath))
+		if !unknownKeys && keyType != addrs.UnknownKeyType {
+			for _, key := range knownKeys {
+				if _, ok := instances[key]; ok {
+					continue
+				}
+				if instChanges.Has(addr.Instance(key).Absolute(d.ModulePath)) {
+					// A change is recorded for this instance (such as a
+					// pending deletion), so it was intentionally omitted above.
+					continue
+				}
+				if rs != nil && rs.Instances[key] != nil {
+					// Still tracked in state, so it was omitted above for a
+					// specific reason rather than being excluded by targeting.
+					continue
+				}
+				instances[key] = cty.UnknownVal(ty)
+			}
 		}
+	}
 
-		val := ios.Value
+	if len(instances) == 0 {
+		switch d.Operation {
+		case walkPlan, walkApply:
+			// During plan and apply as we evaluate each removed instance they
+			// are removed from the working state. Since we know there are no
+			// instances, return an empty container of the expected type.
+			switch {
+			case config.Count != nil:
+				return cty.EmptyTupleVal, diags
+			case config.ForEach != nil:
+				return cty.EmptyObjectVal, diags
+			default:
+				// While we can reference an expanded resource with 0
+				// instances, we cannot reference instances that do not exist.
+				// Due to the fact that we may have direct references to
+				// instances that may end up in a root output during destroy
+				// (since a planned destroy cannot yet remove root outputs), we
+				// need to return a dynamic value here to allow evaluation to
+				// continue.
+				log.Printf("[ERROR] unknown instance %q referenced during %s", addr.Absolute(d.ModulePath), d.Operation)
+				return cty.DynamicVal, diags
+			}
 
-		instances[key] = val
+		case walkImport:
+			// Unlike in plan and apply above we can't be sure the count or
+			// for_each instances are empty, so we return a DynamicVal. We
+			// don't really have a good value to return otherwise -- empty
+			// values will fail for direct index expressions, and unknown
+			// Lists and Maps could fail in some type unifications.
+			switch {
+			case config.Count != nil:
+				return cty.DynamicVal, diags
+			case config.ForEach != nil:
+				return cty.DynamicVal, diags
+			default:
+				return cty.UnknownVal(ty), diags
+			}
+
+		default:
+			// We should only end up here during the validate walk (or
+			// console/eval), since later walks should have at least partial
+			// states populated for all resources in the configuration.
+			switch {
+			case config.Count != nil:
+				return deprecation.MarkDeprecatedValues(cty.DynamicVal, schema.Body, addr.Absolute(d.ModulePath).String()), diags
+			case config.ForEach != nil:
+				return deprecation.MarkDeprecatedValues(cty.DynamicVal, schema.Body, addr.Absolute(d.ModulePath).String()), diags
+			default:
+				// We don't know the values of the single resource instance, but we know the general
+				// shape these values will take.
+				content := map[string]cty.Value{}
+				for attr, attrType := range ty.AttributeTypes() {
+					content[attr] = cty.UnknownVal(attrType)
+				}
+
+				return deprecation.MarkDeprecatedValues(cty.ObjectVal(content), schema.Body, addr.Absolute(d.ModulePath).String()), diags
+			}
+		}
 	}
 
 	// ret should be populated with a valid value in all cases below
@@ -763,7 +955,7 @@ func (d *evaluationStateData) GetResource(addr addrs.Resource, rng tfdiags.Sourc
 					continue
 				}
 
-				vals[int(intKey)] = instance
+				vals[int(intKey)] = deprecation.MarkDeprecatedValues(instance, schema.Body, addr.Absolute(d.ModulePath).Instance(key).String())
 			}
 
 			// Insert unknown values where there are any missing instances
@@ -785,7 +977,7 @@ func (d *evaluationStateData) GetResource(addr addrs.Resource, rng tfdiags.Sourc
 				// old key that is being dropped and not used for evaluation
 				continue
 			}
-			vals[string(strKey)] = instance
+			vals[string(strKey)] = deprecation.MarkDeprecatedValues(instance, schema.Body, addr.Absolute(d.ModulePath).Instance(key).String())
 		}
 
 		if len(vals) > 0 {
@@ -805,7 +997,7 @@ func (d *evaluationStateData) GetResource(addr addrs.Resource, rng tfdiags.Sourc
 			val = cty.UnknownVal(ty)
 		}
 
-		ret = val
+		ret = deprecation.MarkDeprecatedValues(val, schema.Body, addr.Absolute(d.ModulePath).String())
 	}
 
 	return ret, diags
@@ -925,7 +1117,7 @@ func (d *evaluationStateData) getListResource(config *configs.Resource, rng tfdi
 func (d *evaluationStateData) getEphemeralResource(addr addrs.Resource, rng tfdiags.SourceRange) (cty.Value, tfdiags.Diagnostics) {
 	var diags tfdiags.Diagnostics
 
-	if d.Operation == walkValidate || d.Operation == walkEval {
+	if d.Operation == walkValidate || d.Operation == walkEval || d.Operation == walkInit {
 		// Ephemeral instances are never live during the validate walk. Eval is
 		// similarly offline, and since there is no value stored we can't return
 		// anything other than dynamic.
@@ -1045,6 +1237,12 @@ func (d *evaluationStateData) getResourceSchema(addr addrs.Resource, providerAdd
 func (d *evaluationStateData) GetOutput(addr addrs.OutputValue, rng tfdiags.SourceRange) (cty.Value, tfdiags.Diagnostics) {
 	var diags tfdiags.Diagnostics
 
+	if d.Operation == walkInit {
+		// During init walks we don't have any state or prior knowledge
+		// about resources, so we just return unknown.
+		return cty.DynamicVal, diags
+	}
+
 	// First we'll make sure the requested value is declared in configuration,
 	// so we can produce a nice message if not.
 	moduleConfig := d.Evaluator.Config.DescendantForInstance(d.ModulePath)
@@ -1074,27 +1272,24 @@ func (d *evaluationStateData) GetOutput(addr addrs.OutputValue, rng tfdiags.Sour
 		return cty.DynamicVal, diags
 	}
 
-	output := d.Evaluator.State.OutputValue(addr.Absolute(d.ModulePath))
-	if output == nil {
-		// Then the output itself returned null, so we'll package that up and
-		// pass it on.
-		output = &states.OutputValue{
-			Addr:      addr.Absolute(d.ModulePath),
-			Value:     cty.NilVal,
-			Sensitive: config.Sensitive,
-		}
-	} else if output.Value == cty.NilVal || output.Value.IsNull() {
-		// Then we did get a value but Terraform itself thought it was NilVal
-		// so we treat this as if the value isn't yet known.
-		output.Value = cty.DynamicVal
+	var value cty.Value
+	if !d.Evaluator.NamedValues.HasOutputValue(addr.Absolute(d.ModulePath)) {
+		value = cty.DynamicVal
+	} else {
+		value = d.Evaluator.NamedValues.GetOutputValue(addr.Absolute(d.ModulePath))
 	}
 
-	val := output.Value
-	if output.Sensitive {
-		val = val.Mark(marks.Sensitive)
+	if config.Sensitive {
+		value = value.Mark(marks.Sensitive)
+	}
+	if config.Ephemeral {
+		value = value.Mark(marks.Ephemeral)
+	}
+	if config.DeprecatedSet {
+		value = value.Mark(marks.NewDeprecation(config.Deprecated, addr.InModule(d.Module).ForDisplay()))
 	}
 
-	return val, diags
+	return value, diags
 }
 
 // moduleDisplayAddr returns a string describing the given module instance

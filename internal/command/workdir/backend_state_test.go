@@ -1,15 +1,16 @@
-// Copyright (c) HashiCorp, Inc.
+// Copyright IBM Corp. 2014, 2026
 // SPDX-License-Identifier: BUSL-1.1
 
 package workdir
 
 import (
 	"encoding/json"
-	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	tfaddr "github.com/hashicorp/terraform-registry-address"
+	"github.com/hashicorp/terraform/internal/getproviders"
 	"github.com/hashicorp/terraform/version"
 )
 
@@ -57,7 +58,8 @@ func TestParseBackendStateFile(t *testing.T) {
 				"terraform_version": "0.8.0",
 				"backend": {
 					"type": "treasure_chest_buried_on_a_remote_island",
-					"config": {}
+					"config": {},
+					"hash" : 12345
 				}
 			}`,
 			Want: &BackendStateFile{
@@ -66,6 +68,7 @@ func TestParseBackendStateFile(t *testing.T) {
 				Backend: &BackendConfigState{
 					Type:      "treasure_chest_buried_on_a_remote_island",
 					ConfigRaw: json.RawMessage("{}"),
+					Hash:      12345,
 				},
 			},
 		},
@@ -84,8 +87,11 @@ func TestParseBackendStateFile(t *testing.T) {
 						"source": "registry.terraform.io/my-org/foobar",
 						"config": {
 							"credentials": "./creds.json"
-						}
-					}
+						},
+						"hash" : 12345
+					},
+					"hash" : 12345,
+					"provider_supply_mode": "managed_by_terraform"
 				}
 			}`,
 			Want: &BackendStateFile{
@@ -101,6 +107,8 @@ func TestParseBackendStateFile(t *testing.T) {
 						"bucket": "my-bucket",
 						"region": "saturn"
 					}`),
+					Hash:               12345,
+					ProviderSupplyMode: getproviders.ManagedByTerraform,
 				},
 			},
 		},
@@ -110,7 +118,8 @@ func TestParseBackendStateFile(t *testing.T) {
 				"terraform_version": "9.9.9",
 				"backend": {
 					"type": "treasure_chest_buried_on_a_remote_island",
-					"config": {}
+					"config": {},
+					"hash" : 12345
 				},
 				"state_store": {
 					"type": "foobar_baz",
@@ -120,11 +129,33 @@ func TestParseBackendStateFile(t *testing.T) {
 					},
 					"provider": {
 						"version": "1.2.3",
-						"source": "registry.terraform.io/my-org/foobar"
-					}
+						"source": "registry.terraform.io/my-org/foobar",
+						"hash" : 12345
+					},
+					"hash" : 12345
 				}
 			}`,
 			WantErr: `encountered a malformed backend state file that contains state for both a 'backend' and a 'state_store' block`,
+		},
+		"detection of malformed state: missing 'provider_supply_mode' when state store is in use": {
+			Input: `{
+				"version": 3,
+				"terraform_version": "9.9.9",
+				"state_store": {
+					"type": "foobar_baz",
+					"config": {
+						"provider": "foobar",
+						"bucket": "my-bucket"
+					},
+					"provider": {
+						"version": "1.2.3",
+						"source": "registry.terraform.io/my-org/foobar",
+						"hash" : 12345
+					},
+					"hash" : 12345
+				}
+			}`,
+			WantErr: `encountered a malformed backend state file with a 'state_store' block that is missing the required 'provider_supply_mode' property`,
 		},
 	}
 
@@ -153,6 +184,8 @@ func TestParseBackendStateFile(t *testing.T) {
 }
 
 func TestEncodeBackendStateFile(t *testing.T) {
+	noVersionData := ""
+
 	tfVersion := version.Version
 	tests := map[string]struct {
 		Input   *BackendStateFile
@@ -162,19 +195,147 @@ func TestEncodeBackendStateFile(t *testing.T) {
 		"encoding a backend state file when state_store is in use": {
 			Input: &BackendStateFile{
 				StateStore: &StateStoreConfigState{
-					Type:      "foobar_baz",
-					Provider:  getTestProviderState(t, "1.2.3", "registry.terraform.io", "my-org", "foobar", `{"foo": "bar"}`),
-					ConfigRaw: json.RawMessage([]byte(`{"foo":"bar"}`)),
-					Hash:      123,
+					Type:               "foobar_baz",
+					Provider:           getTestProviderState(t, "1.2.3", "registry.terraform.io", "my-org", "foobar", `{"foo": "bar"}`),
+					ProviderSupplyMode: getproviders.ManagedByTerraform,
+					ConfigRaw:          json.RawMessage([]byte(`{"foo":"bar"}`)),
+					Hash:               123,
 				},
 			},
-			Want: []byte("{\n  \"version\": 3,\n  \"terraform_version\": \"" + tfVersion + "\",\n  \"state_store\": {\n    \"type\": \"foobar_baz\",\n    \"provider\": {\n      \"version\": \"1.2.3\",\n      \"source\": \"registry.terraform.io/my-org/foobar\",\n      \"config\": {\n        \"foo\": \"bar\"\n      }\n    },\n    \"config\": {\n      \"foo\": \"bar\"\n    },\n    \"hash\": 123\n  }\n}"),
+			Want: []byte(`{
+  "version": 3,
+  "terraform_version": "` + tfVersion + `",
+  "state_store": {
+    "type": "foobar_baz",
+    "provider": {
+      "version": "1.2.3",
+      "source": "registry.terraform.io/my-org/foobar",
+      "config": {
+        "foo": "bar"
+      }
+    },
+    "config": {
+      "foo": "bar"
+    },
+    "hash": 123,
+    "provider_supply_mode": "managed_by_terraform"
+  }
+}`),
 		},
-		"it returns an error when neither backend nor state_store config state are present": {
+		"it's valid to record no version data when a builtin provider is used for state store": {
+			Input: &BackendStateFile{
+				StateStore: &StateStoreConfigState{
+					Type: "foobar_baz",
+					// Note - no version data in the provider description below
+					Provider:           getTestProviderState(t, noVersionData, string(tfaddr.BuiltInProviderHost), string(tfaddr.BuiltInProviderNamespace), "foobar", `{"foo": "bar"}`),
+					ProviderSupplyMode: getproviders.BuiltIn,
+					ConfigRaw:          json.RawMessage([]byte(`{"foo":"bar"}`)),
+					Hash:               123,
+				},
+			},
+			Want: []byte(`{
+  "version": 3,
+  "terraform_version": "` + tfVersion + `",
+  "state_store": {
+    "type": "foobar_baz",
+    "provider": {
+      "version": null,
+      "source": "terraform.io/builtin/foobar",
+      "config": {
+        "foo": "bar"
+      }
+    },
+    "config": {
+      "foo": "bar"
+    },
+    "hash": 123,
+    "provider_supply_mode": "built_in"
+  }
+}`),
+		},
+		"it's valid to record no version data when a re-attached provider is used for state store": {
+			Input: &BackendStateFile{
+				StateStore: &StateStoreConfigState{
+					Type: "foobar_baz",
+					// Note - no version data in the provider description below
+					Provider:           getTestProviderState(t, noVersionData, "registry.terraform.io", "hashicorp", "foobar", `{"foo": "bar"}`),
+					ProviderSupplyMode: getproviders.Reattached,
+					ConfigRaw:          json.RawMessage([]byte(`{"foo":"bar"}`)),
+					Hash:               123,
+				},
+			},
+			Want: []byte(`{
+  "version": 3,
+  "terraform_version": "` + tfVersion + `",
+  "state_store": {
+    "type": "foobar_baz",
+    "provider": {
+      "version": null,
+      "source": "registry.terraform.io/hashicorp/foobar",
+      "config": {
+        "foo": "bar"
+      }
+    },
+    "config": {
+      "foo": "bar"
+    },
+    "hash": 123,
+    "provider_supply_mode": "reattached"
+  }
+}`),
+		},
+		"it's valid to record no version data when a developer override provider is used for state store": {
+			Input: &BackendStateFile{
+				StateStore: &StateStoreConfigState{
+					Type: "foobar_baz",
+					// Note - no version data in the provider description below
+					Provider:           getTestProviderState(t, noVersionData, "registry.terraform.io", "hashicorp", "foobar", `{"foo": "bar"}`),
+					ProviderSupplyMode: getproviders.DevOverride,
+					ConfigRaw:          json.RawMessage([]byte(`{"foo":"bar"}`)),
+					Hash:               123,
+				},
+			},
+			Want: []byte(`{
+  "version": 3,
+  "terraform_version": "` + tfVersion + `",
+  "state_store": {
+    "type": "foobar_baz",
+    "provider": {
+      "version": null,
+      "source": "registry.terraform.io/hashicorp/foobar",
+      "config": {
+        "foo": "bar"
+      }
+    },
+    "config": {
+      "foo": "bar"
+    },
+    "hash": 123,
+    "provider_supply_mode": "dev_override"
+  }
+}`),
+		},
+		"error when neither backend nor state_store config state are present": {
 			Input: &BackendStateFile{},
-			Want:  []byte("{\n  \"version\": 3,\n  \"terraform_version\": \"" + tfVersion + "\"\n}"),
+			Want: []byte(`{
+  "version": 3,
+  "terraform_version": "` + tfVersion + `"
+}`),
 		},
-		"it returns an error when the provider source's hostname is missing": {
+		"error when the provider is managed by Terraform and the provider version is missing": {
+			Input: &BackendStateFile{
+				StateStore: &StateStoreConfigState{
+					Type: "foobar_baz",
+					// Note - no version data in the provider description below
+					Provider:           getTestProviderState(t, noVersionData, "registry.terraform.io", "my-org", "foobar", ""),
+					ProviderSupplyMode: getproviders.ManagedByTerraform,
+					ConfigRaw:          json.RawMessage([]byte(`{"foo":"bar"}`)),
+					Hash:               123,
+				},
+			},
+			WantErr: `state store is not valid: provider version data is missing`,
+		},
+		"error when the provider source's hostname is missing": {
 			Input: &BackendStateFile{
 				StateStore: &StateStoreConfigState{
 					Type:      "foobar_baz",
@@ -185,7 +346,7 @@ func TestEncodeBackendStateFile(t *testing.T) {
 			},
 			WantErr: `state store is not valid: Unknown hostname: Expected hostname in the provider address to be set`,
 		},
-		"it returns an error when the provider source's hostname and namespace are missing ": {
+		"error when the provider source's hostname and namespace are missing ": {
 			Input: &BackendStateFile{
 				StateStore: &StateStoreConfigState{
 					Type:      "foobar_baz",
@@ -196,7 +357,7 @@ func TestEncodeBackendStateFile(t *testing.T) {
 			},
 			WantErr: `state store is not valid: Unknown hostname: Expected hostname in the provider address to be set`,
 		},
-		"it returns an error when the provider source is completely missing ": {
+		"error when the provider source is completely missing ": {
 			Input: &BackendStateFile{
 				StateStore: &StateStoreConfigState{
 					Type:      "foobar_baz",
@@ -207,7 +368,7 @@ func TestEncodeBackendStateFile(t *testing.T) {
 			},
 			WantErr: `state store is not valid: Empty provider address: Expected address composed of hostname, provider namespace and name`,
 		},
-		"it returns an error when both backend and state_store config state are present": {
+		"error when both backend and state_store config state are present": {
 			Input: &BackendStateFile{
 				Backend: &BackendConfigState{
 					Type:      "foobar",
@@ -246,12 +407,10 @@ func TestEncodeBackendStateFile(t *testing.T) {
 				t.Errorf("wrong result\n%s", diff)
 			}
 		})
-
 	}
 }
 
 func TestBackendStateFile_DeepCopy(t *testing.T) {
-
 	tests := map[string]struct {
 		file *BackendStateFile
 	}{
@@ -286,8 +445,8 @@ func TestBackendStateFile_DeepCopy(t *testing.T) {
 		t.Run(tn, func(t *testing.T) {
 			copy := tc.file.DeepCopy()
 
-			if !reflect.DeepEqual(copy, tc.file) {
-				t.Fatalf("unexpected difference in backend state data:\n got %#v, want %#v", copy, tc.file)
+			if diff := cmp.Diff(copy, tc.file); diff != "" {
+				t.Fatalf("unexpected difference in backend state data:\n %s", diff)
 			}
 		})
 	}

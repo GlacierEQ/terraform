@@ -1,4 +1,4 @@
-// Copyright (c) HashiCorp, Inc.
+// Copyright IBM Corp. 2014, 2026
 // SPDX-License-Identifier: BUSL-1.1
 
 package remote
@@ -6,6 +6,7 @@ package remote
 import (
 	"github.com/hashicorp/terraform/internal/providers"
 	"github.com/hashicorp/terraform/internal/states/statemgr"
+	"github.com/hashicorp/terraform/internal/tfdiags"
 )
 
 // NewRemoteGRPC returns a remote state manager (remote.State) containing
@@ -52,16 +53,49 @@ type grpcClient struct {
 // and returns a copy of the downloaded state data.
 //
 // Implementation of remote.Client
-func (g *grpcClient) Get() (*Payload, error) {
-	panic("not implemented yet")
+func (g *grpcClient) Get() (*Payload, tfdiags.Diagnostics) {
+	req := providers.ReadStateBytesRequest{
+		TypeName: g.typeName,
+		StateId:  g.stateId,
+	}
+	resp := g.provider.ReadStateBytes(req)
+
+	if len(resp.Bytes) == 0 {
+		// No state to return
+		return nil, resp.Diagnostics
+	}
+
+	// TODO: Remove or replace use of MD5?
+	// The MD5 value here is never used.
+	payload := &Payload{
+		Data: resp.Bytes,
+		MD5:  []byte{}, // empty, as this is unused downstream
+	}
+	return payload, resp.Diagnostics
 }
 
 // Put invokes the WriteStateBytes gRPC method in the plugin protocol
 // and to transfer state data to the remote location.
 //
 // Implementation of remote.Client
-func (g *grpcClient) Put(state []byte) error {
-	panic("not implemented yet")
+func (g *grpcClient) Put(state []byte) tfdiags.Diagnostics {
+	if len(state) == 0 {
+		var diags tfdiags.Diagnostics
+		return diags.Append(tfdiags.Sourceless(
+			tfdiags.Error,
+			"Refusing to write empty remote state snapshot",
+			"Terraform produced an empty state file and will not upload it to remote storage. This indicates a bug in Terraform; please report it.",
+		))
+	}
+
+	req := providers.WriteStateBytesRequest{
+		TypeName: g.typeName,
+		StateId:  g.stateId,
+		Bytes:    state,
+	}
+	resp := g.provider.WriteStateBytes(req)
+
+	return resp.Diagnostics
 }
 
 // Delete invokes the DeleteState gRPC method in the plugin protocol
@@ -72,21 +106,27 @@ func (g *grpcClient) Put(state []byte) error {
 // interface's DeleteWorkspace method.
 //
 // Implementation of remote.Client
-func (g *grpcClient) Delete() error {
+func (g *grpcClient) Delete() tfdiags.Diagnostics {
 	req := providers.DeleteStateRequest{
 		TypeName: g.typeName,
 		StateId:  g.stateId,
 	}
 	resp := g.provider.DeleteState(req)
-	return resp.Diagnostics.Err()
+	return resp.Diagnostics
 }
 
 // Lock invokes the LockState gRPC method in the plugin protocol
 // to lock a named state in the remote location.
 //
 // Implementation of remote.Client
-func (g *grpcClient) Lock(*statemgr.LockInfo) (string, error) {
-	panic("not implemented yet")
+func (g *grpcClient) Lock(lock *statemgr.LockInfo) (string, error) {
+	req := providers.LockStateRequest{
+		TypeName:  g.typeName,
+		StateId:   g.stateId,
+		Operation: lock.Operation,
+	}
+	resp := g.provider.LockState(req)
+	return resp.LockId, resp.Diagnostics.Err()
 }
 
 // Unlock invokes the UnlockState gRPC method in the plugin protocol
@@ -94,5 +134,11 @@ func (g *grpcClient) Lock(*statemgr.LockInfo) (string, error) {
 //
 // Implementation of remote.Client
 func (g *grpcClient) Unlock(id string) error {
-	panic("not implemented yet")
+	req := providers.UnlockStateRequest{
+		TypeName: g.typeName,
+		StateId:  g.stateId,
+		LockId:   id,
+	}
+	resp := g.provider.UnlockState(req)
+	return resp.Diagnostics.Err()
 }

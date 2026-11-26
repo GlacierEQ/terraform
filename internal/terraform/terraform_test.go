@@ -1,4 +1,4 @@
-// Copyright (c) HashiCorp, Inc.
+// Copyright IBM Corp. 2014, 2026
 // SPDX-License-Identifier: BUSL-1.1
 
 package terraform
@@ -26,6 +26,7 @@ import (
 	"github.com/hashicorp/terraform/internal/provisioners"
 	"github.com/hashicorp/terraform/internal/registry"
 	"github.com/hashicorp/terraform/internal/states"
+	"github.com/hashicorp/terraform/internal/tfdiags"
 
 	_ "github.com/hashicorp/terraform/internal/logging"
 )
@@ -64,11 +65,14 @@ func testModuleWithSnapshot(t *testing.T, name string) (*configs.Config, *config
 	// We need to be able to exercise experimental features in our integration tests.
 	loader.AllowLanguageExperiments(true)
 
+	initializer := func(rootMod *configs.Module, walker configs.ModuleWalker) (*configs.Config, tfdiags.Diagnostics) {
+		return BuildConfigWithGraph(rootMod, walker, nil, configs.MockDataLoaderFunc(loader.LoadExternalMockData))
+	}
 	// Test modules usually do not refer to remote sources, and for local
 	// sources only this ultimately just records all of the module paths
 	// in a JSON file so that we can load them below.
-	inst := initwd.NewModuleInstaller(loader.ModulesDir(), loader, registry.NewClient(nil, nil))
-	_, instDiags := inst.InstallModules(context.Background(), dir, "tests", true, false, initwd.ModuleInstallHooksImpl{})
+	inst := initwd.NewModuleInstaller(loader.ModulesDir(), loader, registry.NewClient(nil, nil), initializer)
+	_, instDiags := inst.InstallModules(context.Background(), dir, "tests", true, false)
 	if instDiags.HasErrors() {
 		t.Fatal(instDiags.Err())
 	}
@@ -79,17 +83,141 @@ func testModuleWithSnapshot(t *testing.T, name string) (*configs.Config, *config
 		t.Fatalf("failed to refresh modules after installation: %s", err)
 	}
 
-	config, snap, diags := loader.LoadConfigWithSnapshot(dir)
+	config, snap, diags := testLoadWithSnapshot(dir, loader, nil)
 	if diags.HasErrors() {
-		t.Fatal(diags.Error())
+		t.Fatal(diags.Err())
 	}
 
 	return config, snap
 }
 
+func testLoadWithSnapshot(dir string, loader *configload.Loader, vars InputValues) (*configs.Config, *configload.Snapshot, tfdiags.Diagnostics) {
+	var diags tfdiags.Diagnostics
+
+	rootMod, configDiags := loader.LoadRootModule(dir)
+	if configDiags.HasErrors() {
+		diags = diags.Append(configDiags)
+		return nil, nil, diags
+	}
+
+	walkerSnapshot, snap := loader.ModuleWalkerSnapshot()
+	config, buildDiags := BuildConfigWithGraph(
+		rootMod,
+		walkerSnapshot,
+		vars,
+		configs.MockDataLoaderFunc(loader.LoadExternalMockData),
+	)
+	if buildDiags.HasErrors() {
+		diags = diags.Append(buildDiags)
+		return nil, nil, diags
+	}
+
+	snapDiags := loader.AddRootModuleToSnapshot(snap, dir)
+	if snapDiags.HasErrors() {
+		diags = diags.Append(snapDiags)
+		return nil, nil, diags
+	}
+
+	return config, snap, nil
+}
+
 // testModuleInline takes a map of path -> config strings and yields a config
 // structure with those files loaded from disk
-func testModuleInline(t testing.TB, sources map[string]string) *configs.Config {
+func testModuleInline(t testing.TB, sources map[string]string, parserOpts ...configs.Option) *configs.Config {
+	return testModuleInlineWithVars(t, sources, nil, parserOpts...)
+}
+
+// testModuleInlineWithVars is the same as testModuleInline but also allows passing in variable values to be used when loading the config.
+func testModuleInlineWithVars(
+	t testing.TB,
+	sources map[string]string,
+	vars InputValues,
+	parserOpts ...configs.Option,
+) *configs.Config {
+	config, diags := testModuleInlineWithVarsReturnDiags(t, sources, vars, parserOpts...)
+	if diags != nil && diags.HasErrors() {
+		t.Fatal(diags.Err())
+	}
+	return config
+}
+
+func testModuleInlineWithVarsReturnDiags(
+	t testing.TB,
+	sources map[string]string,
+	vars InputValues,
+	parserOpts ...configs.Option,
+) (*configs.Config, tfdiags.Diagnostics) {
+	t.Helper()
+
+	cfgPath, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for path, configStr := range sources {
+		dir := filepath.Dir(path)
+		if dir != "." {
+			err := os.MkdirAll(filepath.Join(cfgPath, dir), os.FileMode(0777))
+			if err != nil {
+				t.Fatalf("Error creating subdir: %s", err)
+			}
+		}
+		// Write the configuration
+		cfgF, err := os.Create(filepath.Join(cfgPath, path))
+		if err != nil {
+			t.Fatalf("Error creating temporary file for config: %s", err)
+		}
+
+		_, err = io.Copy(cfgF, strings.NewReader(configStr))
+		cfgF.Close()
+		if err != nil {
+			t.Fatalf("Error creating temporary file for config: %s", err)
+		}
+	}
+
+	loader, cleanup := configload.NewLoaderForTests(t, parserOpts...)
+	defer cleanup()
+
+	// We need to be able to exercise experimental features in our integration tests.
+	loader.AllowLanguageExperiments(true)
+
+	initializer := func(rootMod *configs.Module, walker configs.ModuleWalker) (*configs.Config, tfdiags.Diagnostics) {
+		return BuildConfigWithGraph(rootMod, walker, vars, configs.MockDataLoaderFunc(loader.LoadExternalMockData))
+	}
+	// Test modules usually do not refer to remote sources, and for local
+	// sources only this ultimately just records all of the module paths
+	// in a JSON file so that we can load them below.
+	inst := initwd.NewModuleInstaller(loader.ModulesDir(), loader, registry.NewClient(nil, nil), initializer)
+	_, instDiags := inst.InstallModules(context.Background(), cfgPath, "tests", true, false)
+	if instDiags.HasErrors() {
+		return nil, instDiags
+	}
+
+	// Since module installer has modified the module manifest on disk, we need
+	// to refresh the cache of it in the loader.
+	if err := loader.RefreshModules(); err != nil {
+		t.Fatalf("failed to refresh modules after installation: %s", err)
+	}
+
+	rootMod, hclDiags := loader.LoadRootModuleWithTests(cfgPath, "tests")
+	if hclDiags.HasErrors() {
+		return nil, tfdiags.Diagnostics{}.Append(hclDiags)
+	}
+
+	config, buildDiags := BuildConfigWithGraph(
+		rootMod,
+		loader.ModuleWalker(),
+		vars,
+		configs.MockDataLoaderFunc(loader.LoadExternalMockData),
+	)
+	if buildDiags.HasErrors() {
+		return nil, buildDiags
+	}
+
+	return config, nil
+}
+
+func testRootModuleInline(t testing.TB, sources map[string]string, ignoreParsingErrors bool) *configs.Module {
 	t.Helper()
 
 	cfgPath, err := filepath.EvalSymlinks(t.TempDir())
@@ -124,27 +252,12 @@ func testModuleInline(t testing.TB, sources map[string]string) *configs.Config {
 	// We need to be able to exercise experimental features in our integration tests.
 	loader.AllowLanguageExperiments(true)
 
-	// Test modules usually do not refer to remote sources, and for local
-	// sources only this ultimately just records all of the module paths
-	// in a JSON file so that we can load them below.
-	inst := initwd.NewModuleInstaller(loader.ModulesDir(), loader, registry.NewClient(nil, nil))
-	_, instDiags := inst.InstallModules(context.Background(), cfgPath, "tests", true, false, initwd.ModuleInstallHooksImpl{})
-	if instDiags.HasErrors() {
-		t.Fatal(instDiags.Err())
-	}
-
-	// Since module installer has modified the module manifest on disk, we need
-	// to refresh the cache of it in the loader.
-	if err := loader.RefreshModules(); err != nil {
-		t.Fatalf("failed to refresh modules after installation: %s", err)
-	}
-
-	config, diags := loader.LoadConfig(cfgPath, configs.MatchTestFiles("tests"))
-	if diags.HasErrors() {
+	mod, diags := loader.Parser().LoadConfigDir(cfgPath)
+	if diags.HasErrors() && !ignoreParsingErrors {
 		t.Fatal(diags.Error())
 	}
 
-	return config
+	return mod
 }
 
 // testSetResourceInstanceCurrent is a helper function for tests that sets a Current,
@@ -259,6 +372,33 @@ func mustModuleInstance(s string) addrs.ModuleInstance {
 		panic(diags.Err())
 	}
 	return p
+}
+
+func mustActionInstanceAddr(s string) addrs.AbsActionInstance {
+	addr, diags := addrs.ParseAbsActionInstanceStr(s)
+	if diags.HasErrors() {
+		panic(diags.Err())
+	}
+	return addr
+}
+
+// mustTargetPattern parses a target in the same way as the -target option.
+func mustTargetPattern(s string) addrs.TargetPattern {
+	target, diags := addrs.ParseTargetStr(s)
+	if diags.HasErrors() {
+		panic(diags.Err())
+	}
+	return target
+}
+
+// mustActionTargetPattern parses a target in the same way as the -invoke
+// option.
+func mustActionTargetPattern(s string) addrs.TargetPattern {
+	target, diags := addrs.ParseTargetActionStr(s)
+	if diags.HasErrors() {
+		panic(diags.Err())
+	}
+	return target
 }
 
 // HookRecordApplyOrder is a test hook that records the order of applies
@@ -527,17 +667,17 @@ aws_instance.foo.1:
   type = aws_instance
 `
 const testTerraformApplyForEachVariableStr = `
-aws_instance.foo["b15c6d616d6143248c575900dff57325eb1de498"]:
+aws_instance.foo["c729eaf54df19d13da8a6b99c6c977e5e804f60f398f36f5efae3031d15b6a23"]:
   ID = foo
   provider = provider["registry.terraform.io/hashicorp/aws"]
   foo = foo
   type = aws_instance
-aws_instance.foo["c3de47d34b0a9f13918dd705c141d579dd6555fd"]:
+aws_instance.foo["ceae2100344ee7981c4793ac92d55796e55409ebfe6121931fcc40bea0cee9ff"]:
   ID = foo
   provider = provider["registry.terraform.io/hashicorp/aws"]
   foo = foo
   type = aws_instance
-aws_instance.foo["e30a7edcc42a846684f2a4eea5f3cd261d33c46d"]:
+aws_instance.foo["f9c0aefd71d3bb8d503529fb7b1662e2f423b21e55db472041c5c653db4d8507"]:
   ID = foo
   provider = provider["registry.terraform.io/hashicorp/aws"]
   foo = foo

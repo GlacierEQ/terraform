@@ -1,4 +1,4 @@
-// Copyright (c) HashiCorp, Inc.
+// Copyright IBM Corp. 2014, 2026
 // SPDX-License-Identifier: BUSL-1.1
 
 package graph
@@ -78,9 +78,30 @@ func (n *NodeProviderConfigure) Execute(ctx *EvalContext) {
 		return
 	}
 
-	body, hclDiags := hcldec.Decode(n.Config.Config, spec, hclContext)
-	n.File.AppendDiagnostics(moreDiags)
-	if hclDiags.HasErrors() {
+	// This means we are using a mock provider, which may contain not-yet-evaluated
+	// mock data, so we will evaluate the data here.
+	if mock, ok := n.Provider.(*providers.Mock); ok {
+		for _, res := range mock.Data.MockResources {
+			values, exprHclDiags := res.RawExpr.Value(hclContext)
+			moreDiags = moreDiags.Append(exprHclDiags)
+			res.Defaults = values
+		}
+		for _, res := range mock.Data.MockDataSources {
+			values, exprHclDiags := res.RawExpr.Value(hclContext)
+			moreDiags = moreDiags.Append(exprHclDiags)
+			res.Defaults = values
+		}
+		for _, res := range mock.Data.MockEphemeralResources {
+			values, exprHclDiags := res.RawExpr.Value(hclContext)
+			moreDiags = moreDiags.Append(exprHclDiags)
+			res.Defaults = values
+		}
+	}
+
+	body, decHclDiags := hcldec.Decode(n.Config.Config, spec, hclContext)
+	moreDiags = moreDiags.Append(decHclDiags)
+	if moreDiags.HasErrors() {
+		n.File.AppendDiagnostics(moreDiags)
 		ctx.SetProviderStatus(n.Addr, moduletest.Error)
 		return
 	}
@@ -90,8 +111,9 @@ func (n *NodeProviderConfigure) Execute(ctx *EvalContext) {
 		TerraformVersion: version.SemVer.String(),
 		Config:           unmarkedBody,
 		ClientCapabilities: providers.ClientCapabilities{
-			DeferralAllowed:            false, // TODO: Enable deferrals in test framework.
+			DeferralAllowed:            ctx.deferralAllowed,
 			WriteOnlyAttributesAllowed: true,
+			ComputedBlocksAllowed:      true,
 		},
 	})
 

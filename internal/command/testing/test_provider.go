@@ -1,4 +1,4 @@
-// Copyright (c) HashiCorp, Inc.
+// Copyright IBM Corp. 2014, 2026
 // SPDX-License-Identifier: BUSL-1.1
 
 package testing
@@ -37,9 +37,12 @@ var (
 						"value":                {Type: cty.String, Optional: true},
 						"interrupt_count":      {Type: cty.Number, Optional: true},
 						"destroy_fail":         {Type: cty.Bool, Optional: true, Computed: true},
+						"apply_fail":           {Type: cty.Bool, Optional: true},
 						"create_wait_seconds":  {Type: cty.Number, Optional: true},
 						"destroy_wait_seconds": {Type: cty.Number, Optional: true},
 						"write_only":           {Type: cty.String, Optional: true, WriteOnly: true},
+						"defer":                {Type: cty.Bool, Optional: true},
+						"deprecated":           {Type: cty.String, Optional: true, Computed: true, Deprecated: true},
 					},
 				},
 			},
@@ -59,8 +62,11 @@ var (
 
 						"interrupt_count":      {Type: cty.Number, Computed: true},
 						"destroy_fail":         {Type: cty.Bool, Computed: true},
+						"apply_fail":           {Type: cty.Bool, Optional: true},
 						"create_wait_seconds":  {Type: cty.Number, Computed: true},
 						"destroy_wait_seconds": {Type: cty.Number, Computed: true},
+						"defer":                {Type: cty.Bool, Computed: true},
+						"deprecated":           {Type: cty.String, Computed: true, Deprecated: true},
 					},
 				},
 			},
@@ -207,6 +213,16 @@ func (provider *TestProvider) count(prefix string) int {
 	return count
 }
 
+func (provider *TestProvider) Resources() []string {
+	var keys []string
+	for key := range provider.Store.Data {
+		if strings.HasPrefix(key, provider.ResourcePrefix()) {
+			keys = append(keys, key)
+		}
+	}
+	return keys
+}
+
 func (provider *TestProvider) string(prefix string) string {
 	defer provider.Store.beginRead()()
 
@@ -227,9 +243,18 @@ func (provider *TestProvider) ConfigureProvider(request providers.ConfigureProvi
 
 func (provider *TestProvider) PlanResourceChange(request providers.PlanResourceChangeRequest) providers.PlanResourceChangeResponse {
 	if request.ProposedNewState.IsNull() {
+
+		var deferred *providers.Deferred
+		if shouldBeDeferred := request.PriorState.GetAttr("defer"); !shouldBeDeferred.IsNull() && shouldBeDeferred.True() {
+			deferred = &providers.Deferred{
+				Reason: providers.DeferredReasonResourceConfigUnknown,
+			}
+		}
+
 		// Then this is a delete operation.
 		return providers.PlanResourceChangeResponse{
 			PlannedState: request.ProposedNewState,
+			Deferred:     deferred,
 		}
 	}
 
@@ -252,8 +277,16 @@ func (provider *TestProvider) PlanResourceChange(request providers.PlanResourceC
 		resource = cty.ObjectVal(vals)
 	}
 
+	var deferred *providers.Deferred
+	if shouldBeDeferred := resource.GetAttr("defer"); !shouldBeDeferred.IsKnown() || (!shouldBeDeferred.IsNull() && shouldBeDeferred.True()) {
+		deferred = &providers.Deferred{
+			Reason: providers.DeferredReasonResourceConfigUnknown,
+		}
+	}
+
 	return providers.PlanResourceChangeResponse{
 		PlannedState: resource,
+		Deferred:     deferred,
 	}
 }
 
@@ -316,6 +349,15 @@ func (provider *TestProvider) ApplyResourceChange(request providers.ApplyResourc
 		vals := resource.AsValueMap()
 		vals["destroy_fail"] = cty.False
 		resource = cty.ObjectVal(vals)
+	}
+
+	if applyFail := resource.GetAttr("apply_fail"); !applyFail.IsNull() && applyFail.IsKnown() && applyFail.True() {
+		var diags tfdiags.Diagnostics
+		diags = diags.Append(fmt.Errorf("apply_fail is set to true"))
+		return providers.ApplyResourceChangeResponse{
+			NewState:    cty.NilVal,
+			Diagnostics: diags,
+		}
 	}
 
 	provider.Store.Put(provider.GetResourceKey(id.AsString()), resource)

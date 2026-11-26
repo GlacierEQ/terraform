@@ -1,4 +1,4 @@
-// Copyright (c) HashiCorp, Inc.
+// Copyright IBM Corp. 2014, 2026
 // SPDX-License-Identifier: BUSL-1.1
 
 package pluggable
@@ -327,17 +327,17 @@ func TestPluggable_Workspaces(t *testing.T) {
 				t.Fatalf("unexpected error: %s", err)
 			}
 
-			workspaces, err := p.Workspaces()
+			workspaces, wDiags := p.Workspaces()
 			if mock, ok := tc.provider.(*testing_provider.MockProvider); ok {
 				if !mock.GetStatesCalled {
 					t.Fatal("expected mock's GetStates method to have been called")
 				}
 			}
-			if err != nil {
+			if wDiags.HasErrors() {
 				if tc.wantError == "" {
 					t.Fatalf("unexpected error: %s", err)
 				}
-				if !strings.Contains(err.Error(), tc.wantError) {
+				if !strings.Contains(wDiags.Err().Error(), tc.wantError) {
 					t.Fatalf("expected error %q but got: %q", tc.wantError, err)
 				}
 				return
@@ -383,18 +383,75 @@ func TestPluggable_DeleteWorkspace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %s", err)
 	}
-	err = p.DeleteWorkspace(stateId, false)
+	dwDiags := p.DeleteWorkspace(stateId, false)
 
 	// Assertions
 	if !mock.DeleteStateCalled {
 		t.Fatal("expected mock's DeleteState method to have been called")
 	}
 
-	if err == nil {
+	if !dwDiags.HasErrors() {
 		t.Fatal("test is expected to return an error, but there isn't one")
 	}
 	wantError := "error diagnostic raised from mock"
-	if !strings.Contains(err.Error(), wantError) {
+	if !strings.Contains(dwDiags.Err().Error(), wantError) {
 		t.Fatalf("expected error %q but got: %q", wantError, err)
 	}
+}
+
+func TestPluggable_ProviderSchema(t *testing.T) {
+	t.Run("Returns the expected provider schema", func(t *testing.T) {
+		mock := &testing_provider.MockProvider{
+			GetProviderSchemaResponse: &providers.GetProviderSchemaResponse{
+				Provider: providers.Schema{
+					Body: &configschema.Block{
+						Attributes: map[string]*configschema.Attribute{
+							"custom_attr": {Type: cty.String, Optional: true},
+						},
+					},
+				},
+			},
+		}
+		p, err := NewPluggable(mock, "foobar")
+		if err != nil {
+			t.Fatalf("unexpected error: %s", err)
+		}
+
+		providerSchema := p.ProviderSchema()
+
+		if !mock.GetProviderSchemaCalled {
+			t.Fatal("expected ProviderSchema to call the GetProviderSchema RPC")
+		}
+		if providerSchema == nil {
+			t.Fatal("ProviderSchema returned an unexpected nil schema")
+		}
+		if val := providerSchema.Attributes["custom_attr"]; val == nil {
+			t.Fatalf("expected the returned schema to include an attr called %q, but it was missing. Schema contains attrs: %v",
+				"custom_attr",
+				slices.Sorted(maps.Keys(providerSchema.Attributes)))
+		}
+	})
+
+	t.Run("Returns a nil schema when the provider has an empty schema", func(t *testing.T) {
+		mock := &testing_provider.MockProvider{
+			GetProviderSchemaResponse: &providers.GetProviderSchemaResponse{
+				Provider: providers.Schema{
+					// empty schema
+				},
+			},
+		}
+		p, err := NewPluggable(mock, "foobar")
+		if err != nil {
+			t.Fatalf("unexpected error: %s", err)
+		}
+
+		providerSchema := p.ProviderSchema()
+
+		if !mock.GetProviderSchemaCalled {
+			t.Fatal("expected ProviderSchema to call the GetProviderSchema RPC")
+		}
+		if providerSchema != nil {
+			t.Fatalf("expected ProviderSchema to return a nil schema but got: %#v", providerSchema)
+		}
+	})
 }

@@ -1,4 +1,4 @@
-// Copyright (c) HashiCorp, Inc.
+// Copyright IBM Corp. 2014, 2026
 // SPDX-License-Identifier: BUSL-1.1
 
 package command
@@ -22,6 +22,8 @@ import (
 	"github.com/hashicorp/terraform-svchost/disco"
 	backendInit "github.com/hashicorp/terraform/internal/backend/init"
 	"github.com/hashicorp/terraform/internal/cloud"
+	"github.com/hashicorp/terraform/internal/command/arguments"
+	"github.com/hashicorp/terraform/internal/command/cliconfig"
 	"github.com/hashicorp/terraform/internal/logging"
 	"github.com/hashicorp/terraform/internal/pluginshared"
 	"github.com/hashicorp/terraform/internal/stacksplugin/stacksplugin1"
@@ -76,28 +78,16 @@ var (
 	StacksPluginDataDir = "stacksplugin"
 )
 
-func (c *StacksCommand) realRun(args []string, stdout, stderr io.Writer) int {
-	var pluginCacheDirOverride string
+func (c *StacksCommand) realRun(rawArgs []string, stdout, stderr io.Writer) int {
+	rawArgs = c.Meta.process(rawArgs)
+	args, _ := arguments.ParseStacks(rawArgs)
 
-	args = c.Meta.process(args)
-	cmdFlags := c.Meta.defaultFlagSet("stacks")
-	cmdFlags.StringVar(&pluginCacheDirOverride, "plugin-cache-dir", "", "plugin cache directory")
-	cmdFlags.Usage = func() { c.Ui.Error(c.Help()) }
-	if err := cmdFlags.Parse(args); err != nil {
-		c.Ui.Error(fmt.Sprintf("Error parsing command-line flags: %s\n", err.Error()))
-		return 1
-	}
-
-	if pluginCacheDirOverride != "" {
-		err := c.storeStacksPluginPath(path.Join(pluginCacheDirOverride, StacksPluginDataDir))
+	if args.PluginCacheDirOverride != "" {
+		err := c.storeStacksPluginPath(path.Join(args.PluginCacheDirOverride, StacksPluginDataDir))
 		if err != nil {
 			c.Ui.Error(fmt.Sprintf("Error storing cached stacks plugin path: %s\n", err))
 			return 1
 		}
-		// Remove the cache override arg from the args so it doesn't get passed to the plugin
-		args = slices.DeleteFunc(args, func(arg string) bool {
-			return strings.HasPrefix(arg, "-plugin-cache-dir")
-		})
 	}
 
 	diags := c.initPlugin()
@@ -148,7 +138,57 @@ func (c *StacksCommand) realRun(args []string, stdout, stderr io.Writer) int {
 		return ExitRPCError
 	}
 
-	return stacks1.Execute(args, stdout, stderr)
+	return stacks1.Execute(args.Args, stdout, stderr)
+}
+
+func (c *StacksCommand) resolveDisplayHostname() (string, tfdiags.Diagnostics) {
+	var diags tfdiags.Diagnostics
+	displayHostname := strings.TrimSpace(os.Getenv("TF_STACKS_HOSTNAME"))
+	if displayHostname != "" {
+		return displayHostname, diags
+	}
+
+	displayHostname = strings.TrimSpace(os.Getenv("TF_CLOUD_HOSTNAME"))
+	if displayHostname != "" {
+		return displayHostname, diags
+	}
+
+	credentialsFile, err := cliconfig.CredentialsConfigFile()
+	if err != nil {
+		diags = diags.Append(tfdiags.Sourceless(
+			tfdiags.Warning,
+			"Could not inspect credentials file for stacks hostname, using default hostname",
+			err.Error(),
+		))
+		log.Printf("[TRACE] stacksplugin hostname inference failed, falling back to %q", defaultHostname)
+		return defaultHostname, diags
+	}
+
+	hosts := cliconfig.ReadHostsInCredentialsFile(credentialsFile)
+
+	if len(hosts) == 1 {
+		for host := range hosts {
+			return host.ForDisplay(), diags
+		}
+	}
+
+	if len(hosts) > 1 {
+		hostnames := make([]string, 0, len(hosts))
+		for host := range hosts {
+			hostnames = append(hostnames, fmt.Sprintf("%q", host.ForDisplay()))
+		}
+		slices.Sort(hostnames)
+
+		diags = diags.Append(tfdiags.Sourceless(
+			tfdiags.Error,
+			"Multiple hostnames found in credentials file",
+			fmt.Sprintf("Multiple hostnames found in credentials file: %s. Cannot determine which to use. Set TF_STACKS_HOSTNAME or TF_CLOUD_HOSTNAME to specify the intended host.", strings.Join(hostnames, ", ")),
+		))
+		return "", diags
+	}
+
+	log.Printf("[TRACE] stacksplugin hostname not set, falling back to %q", defaultHostname)
+	return defaultHostname, diags
 }
 
 // discoverAndConfigure is an implementation detail of initPlugin. It fills in the
@@ -188,10 +228,10 @@ func (c *StacksCommand) discoverAndConfigure() tfdiags.Diagnostics {
 		return diags
 	}
 
-	displayHostname := os.Getenv("TF_STACKS_HOSTNAME")
-	if strings.TrimSpace(displayHostname) == "" {
-		log.Printf("[TRACE] stacksplugin hostname not set, falling back to %q", defaultHostname)
-		displayHostname = defaultHostname
+	displayHostname, hostnameDiags := c.resolveDisplayHostname()
+	diags = diags.Append(hostnameDiags)
+	if diags.HasErrors() {
+		return diags
 	}
 
 	hostname, err := svchost.ForComparison(displayHostname)
@@ -214,7 +254,7 @@ func (c *StacksCommand) discoverAndConfigure() tfdiags.Diagnostics {
 		return diags.Append(tfdiags.Sourceless(
 			tfdiags.Error,
 			"Hostname discovery failed",
-			err.Error(),
+			fmt.Sprintf("%s\n\nSet TF_STACKS_HOSTNAME or TF_CLOUD_HOSTNAME to specify the intended host.", err.Error()),
 		))
 	}
 
@@ -227,7 +267,7 @@ func (c *StacksCommand) discoverAndConfigure() tfdiags.Diagnostics {
 		token, err = cloud.CliConfigToken(hostname, cb.Services())
 		if err != nil {
 			// some commands like stacks init and validate could be run without a token so allow it without errors
-			diags.Append(tfdiags.Sourceless(
+			diags = diags.Append(tfdiags.Sourceless(
 				tfdiags.Warning,
 				"Could not read token from credentials file, proceeding without a token",
 				err.Error(),
@@ -279,7 +319,7 @@ func (c *StacksCommand) discoverAndConfigure() tfdiags.Diagnostics {
 
 func (c *StacksCommand) initPlugin() tfdiags.Diagnostics {
 	var diags tfdiags.Diagnostics
-	var errorSummary = "Stacks plugin initialization error"
+	errorSummary := "Stacks plugin initialization error"
 
 	// Initialization can be aborted by interruption signals
 	ctx, done := c.InterruptibleContext(c.CommandContext())
@@ -308,7 +348,7 @@ func (c *StacksCommand) initPlugin() tfdiags.Diagnostics {
 		return diags.Append(tfdiags.Sourceless(tfdiags.Error, "Stacks plugin download error", err.Error()))
 	}
 
-	var cacheTraceMsg = ""
+	cacheTraceMsg := ""
 	if version.ResolvedFromCache {
 		cacheTraceMsg = " (resolved from cache)"
 	}
@@ -382,8 +422,17 @@ func (c *StacksCommand) Run(args []string) int {
 // Help returns help text for the stacks command.
 func (c *StacksCommand) Help() string {
 	helpText := new(bytes.Buffer)
-	if exitCode := c.realRun([]string{}, helpText, io.Discard); exitCode != 0 {
-		return ""
+	errorText := new(bytes.Buffer)
+
+	parsedArgs := []string{}
+	for _, arg := range os.Args[1:] {
+		if arg == "stacks" {
+			continue // skip stacks command name
+		}
+		parsedArgs = append(parsedArgs, arg)
+	}
+	if exitCode := c.realRun(parsedArgs, helpText, errorText); exitCode != 0 {
+		return errorText.String()
 	}
 
 	return helpText.String()

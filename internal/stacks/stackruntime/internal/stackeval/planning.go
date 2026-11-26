@@ -1,4 +1,4 @@
-// Copyright (c) HashiCorp, Inc.
+// Copyright IBM Corp. 2014, 2026
 // SPDX-License-Identifier: BUSL-1.1
 
 package stackeval
@@ -8,14 +8,12 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/hashicorp/terraform/internal/addrs"
 	"github.com/hashicorp/terraform/internal/depsfile"
 	"github.com/hashicorp/terraform/internal/plans"
-	"github.com/hashicorp/terraform/internal/providers"
+	"github.com/hashicorp/terraform/internal/policy"
 	"github.com/hashicorp/terraform/internal/stacks/stackaddrs"
 	"github.com/hashicorp/terraform/internal/stacks/stackplan"
 	"github.com/hashicorp/terraform/internal/stacks/stackruntime/hooks"
-	"github.com/hashicorp/terraform/internal/stacks/stackruntime/internal/stackeval/stubs"
 	"github.com/hashicorp/terraform/internal/states"
 	"github.com/hashicorp/terraform/internal/terraform"
 	"github.com/hashicorp/terraform/internal/tfdiags"
@@ -31,6 +29,8 @@ type PlanOpts struct {
 	PlanTimestamp time.Time
 
 	DependencyLocks depsfile.Locks
+
+	PolicyClient policy.Client
 }
 
 // Plannable is implemented by objects that can participate in planning.
@@ -105,10 +105,22 @@ func ReportComponentInstance(ctx context.Context, plan *plans.Plan, h *Hooks, se
 		})
 	}
 
+	for _, actInvoke := range plan.Changes.ActionInvocations {
+		cic.ActionInvocation++
+		hookMore(ctx, seq, h.ReportActionInvocationPlanned, &hooks.ActionInvocation{
+			Addr: stackaddrs.AbsActionInvocationInstance{
+				Component: addr,
+				Item:      actInvoke.Addr,
+			},
+			ProviderAddr: actInvoke.ProviderAddr.Provider,
+			Trigger:      actInvoke.ActionTrigger,
+		})
+	}
+
 	hookMore(ctx, seq, h.ReportComponentInstancePlanned, cic)
 }
 
-func PlanComponentInstance(ctx context.Context, main *Main, state *states.State, opts *terraform.PlanOpts, hooks []terraform.Hook, scope ConfigComponentExpressionScope[stackaddrs.AbsComponentInstance]) (*plans.Plan, tfdiags.Diagnostics) {
+func PlanComponentInstance(ctx context.Context, main *Main, state *states.State, opts *terraform.PlanOpts, tfHooks []terraform.Hook, scope ConfigComponentExpressionScope[stackaddrs.AbsComponentInstance]) (*plans.Plan, tfdiags.Diagnostics) {
 	var diags tfdiags.Diagnostics
 
 	// This is our main bridge from the stacks language into the main Terraform
@@ -148,22 +160,10 @@ func PlanComponentInstance(ctx context.Context, main *Main, state *states.State,
 	// configurations from the stack that exist outside of Terraform's
 	// concerns. There are provided directly in the PlanOpts argument.
 
-	providerFactories := make(map[addrs.Provider]providers.Factory, len(providerSchemas))
-	for addr := range providerSchemas {
-		providerFactories[addr] = func() (providers.Interface, error) {
-			// Lazily fetch the unconfigured client for the provider
-			// as and when we need it.
-			provider, err := main.ProviderType(addr).UnconfiguredClient()
-			if err != nil {
-				return nil, err
-			}
-			// this provider should only be used for selected operations
-			return stubs.OfflineProvider(provider), nil
-		}
-	}
+	providerFactories := unconfiguredProviderFactories(main, providerSchemas, opts.ExternalProviders)
 
 	tfCtx, err := terraform.NewContext(&terraform.ContextOpts{
-		Hooks:                    hooks,
+		Hooks:                    tfHooks,
 		Providers:                providerFactories,
 		PreloadedProviderSchemas: providerSchemas,
 		Provisioners:             main.availableProvisioners(),

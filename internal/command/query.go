@@ -1,4 +1,4 @@
-// Copyright (c) HashiCorp, Inc.
+// Copyright IBM Corp. 2014, 2026
 // SPDX-License-Identifier: BUSL-1.1
 
 package command
@@ -10,6 +10,7 @@ import (
 	"github.com/hashicorp/terraform/internal/backend/backendrun"
 	"github.com/hashicorp/terraform/internal/command/arguments"
 	"github.com/hashicorp/terraform/internal/command/views"
+	"github.com/hashicorp/terraform/internal/policy"
 	"github.com/hashicorp/terraform/internal/tfdiags"
 )
 
@@ -32,6 +33,11 @@ Usage: terraform [global options] query [options]
 Query Customization Options:
 
   The following options customize how Terraform will run the query.
+
+  -policies=path        Evaluate policies from a policy set directory against
+                        resources discovered by the query. Use this option more
+                        than once to include multiple policy set paths.
+                        The equivalent --policies=path spelling is also supported.
 
   -var 'foo=bar'        Set a value for one of the input variables in the query
                         file of the configuration. Use this option more than
@@ -75,13 +81,34 @@ func (c *QueryCommand) Run(rawArgs []string) int {
 	// migrated to views.
 	c.Meta.color = !common.NoColor
 	c.Meta.Color = c.Meta.color
+	c.Meta.includeQueryFiles = true
 
 	// Parse and validate flags
 	args, diags := arguments.ParseQuery(rawArgs)
+	diags = diags.Append(c.Validate(args))
 
 	// Instantiate the view, even if there are flag errors, so that we render
 	// diagnostics according to the desired view
 	view := views.NewQuery(args.ViewType, c.View)
+
+	// Log version output
+	view.Version()
+
+	loader, err := c.initConfigLoader()
+	if err != nil {
+		diags = diags.Append(fmt.Errorf("Failed to initialize config loader: %s", err))
+		view.Diagnostics(diags)
+		return 1
+	}
+
+	// We need to collect variables early in this command to ensure that the
+	// values are available when preparing the backend. A PSS backend will need
+	// the values to resolve the provider requirements.
+	var varDiags tfdiags.Diagnostics
+	c.Meta.VariableValues, varDiags = args.Vars.CollectValues(func(filename string, src []byte) {
+		loader.Parser().ForceFileSource(filename, src)
+	})
+	diags = diags.Append(varDiags)
 
 	if diags.HasErrors() {
 		view.Diagnostics(diags)
@@ -90,7 +117,6 @@ func (c *QueryCommand) Run(rawArgs []string) int {
 	}
 
 	// Check for user-supplied plugin path
-	var err error
 	if c.pluginPath, err = c.loadPluginPath(); err != nil {
 		diags = diags.Append(err)
 		view.Diagnostics(diags)
@@ -117,24 +143,27 @@ func (c *QueryCommand) Run(rawArgs []string) int {
 	}
 
 	// Build the operation request
-	opReq, opDiags := c.OperationRequest(be, view, args.ViewType, args.GenerateConfigPath)
+	opReq, opDiags := c.OperationRequest(be, view, args.ViewType, args.GenerateConfigPath, args.PolicyPaths)
 	diags = diags.Append(opDiags)
 	if diags.HasErrors() {
 		view.Diagnostics(diags)
 		return 1
 	}
 
-	// Collect variable value and add them to the operation request
-	diags = diags.Append(c.GatherVariables(opReq, args.Vars))
-	if diags.HasErrors() {
-		view.Diagnostics(diags)
-		return 1
-	}
+	stopPolicyClient := c.configureQueryPolicyClient(be, opReq)
+	defer stopPolicyClient()
+
+	// Assign config loader and variables to the operation request
+	opReq.ConfigLoader = loader
+	opReq.Variables = c.Meta.VariableValues
 
 	// Before we delegate to the backend, we'll print any warning diagnostics
 	// we've accumulated here, since the backend will start fresh with its own
 	// diagnostics.
 	view.Diagnostics(diags)
+	if diags.HasErrors() {
+		return 1
+	}
 	diags = nil
 
 	// Perform the operation
@@ -152,22 +181,32 @@ func (c *QueryCommand) Run(rawArgs []string) int {
 	return op.Result.ExitStatus()
 }
 
+func (c *QueryCommand) configureQueryPolicyClient(be backendrun.OperationsBackend, opReq *backendrun.Operation) func() {
+	remote, isRemoteBackend := be.(BackendWithRemoteTerraformVersion)
+	// Remote execution forwards policy paths to the server; only local
+	// execution needs an in-process policy client.
+	if len(opReq.PolicyPaths) == 0 || (isRemoteBackend && !remote.IsLocalOperations()) {
+		return func() {}
+	}
+
+	client, policyDiags, stopClient := c.PolicyClient(c.CommandContext(), opReq.PolicyPaths, backendPolicyEntitlement(be, policy.PlanEvaluationStage))
+	if opReq.View != nil && policyDiags != nil {
+		opReq.View.PolicyDiagnostics(policyDiags)
+	}
+	opReq.PolicyClient = client
+	return stopClient
+}
+
+func (c *QueryCommand) Validate(args *arguments.Query) (diags tfdiags.Diagnostics) {
+	// The query command's -policies option takes policy set directories, so we
+	// reject anything that isn't a directory here rather than letting it reach
+	// the policy client.
+	return diags.Append(validatePolicySetDirs(args.PolicyPaths))
+}
+
 func (c *QueryCommand) PrepareBackend(args *arguments.State, viewType arguments.ViewType) (backendrun.OperationsBackend, tfdiags.Diagnostics) {
-	backendConfig, diags := c.loadBackendConfig(".")
-	if diags.HasErrors() {
-		return nil, diags
-	}
-
 	// Load the backend
-	be, beDiags := c.Backend(&BackendOpts{
-		BackendConfig: backendConfig,
-		ViewType:      viewType,
-	})
-	diags = diags.Append(beDiags)
-	if beDiags.HasErrors() {
-		return nil, diags
-	}
-
+	be, diags := c.backend(".", viewType)
 	return be, diags
 }
 
@@ -176,6 +215,7 @@ func (c *QueryCommand) OperationRequest(
 	view views.Query,
 	viewType arguments.ViewType,
 	generateConfigOut string,
+	policyPaths []string,
 ) (*backendrun.Operation, tfdiags.Diagnostics) {
 	var diags tfdiags.Diagnostics
 
@@ -187,35 +227,7 @@ func (c *QueryCommand) OperationRequest(
 	opReq.GenerateConfigOut = generateConfigOut
 	opReq.View = view.Operation()
 	opReq.Query = true
-
-	var err error
-	opReq.ConfigLoader, err = c.initConfigLoader()
-	if err != nil {
-		diags = diags.Append(fmt.Errorf("Failed to initialize config loader: %s", err))
-		return nil, diags
-	}
+	opReq.PolicyPaths = policyPaths
 
 	return opReq, diags
-}
-
-func (c *QueryCommand) GatherVariables(opReq *backendrun.Operation, args *arguments.Vars) tfdiags.Diagnostics {
-	var diags tfdiags.Diagnostics
-
-	// FIXME the arguments package currently trivially gathers variable related
-	// arguments in a heterogenous slice, in order to minimize the number of
-	// code paths gathering variables during the transition to this structure.
-	// Once all commands that gather variables have been converted to this
-	// structure, we could move the variable gathering code to the arguments
-	// package directly, removing this shim layer.
-
-	varArgs := args.All()
-	items := make([]arguments.FlagNameValue, len(varArgs))
-	for i := range varArgs {
-		items[i].Name = varArgs[i].Name
-		items[i].Value = varArgs[i].Value
-	}
-	c.Meta.variableArgs = arguments.FlagNameValueSlice{Items: &items}
-	opReq.Variables, diags = c.collectVariableValues()
-
-	return diags
 }

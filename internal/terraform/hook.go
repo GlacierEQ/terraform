@@ -1,13 +1,17 @@
-// Copyright (c) HashiCorp, Inc.
+// Copyright IBM Corp. 2014, 2026
 // SPDX-License-Identifier: BUSL-1.1
 
 package terraform
 
 import (
+	"fmt"
+
 	"github.com/zclconf/go-cty/cty"
 
 	"github.com/hashicorp/terraform/internal/addrs"
+	"github.com/hashicorp/terraform/internal/configs/configschema"
 	"github.com/hashicorp/terraform/internal/plans"
+	"github.com/hashicorp/terraform/internal/policy"
 	"github.com/hashicorp/terraform/internal/providers"
 	"github.com/hashicorp/terraform/internal/states"
 )
@@ -35,7 +39,23 @@ type HookResourceIdentity struct {
 
 // HookActionIdentity is passed to Hook interface methods to fully identify
 // the action being performed.
-type HookActionIdentity = addrs.AbsActionInvocationInstance
+type HookActionIdentity struct {
+	Addr addrs.AbsActionInstance
+
+	ActionTrigger plans.ActionTrigger
+}
+
+func (i *HookActionIdentity) String() string {
+	caller := ""
+	if invoked, ok := i.ActionTrigger.(*plans.InvokeActionTrigger); ok {
+		if invoked.CallingResourceAddr != nil {
+			caller = ", called from " + invoked.CallingResourceAddr.String()
+		}
+	}
+
+	triggeredBy := "triggered by " + i.ActionTrigger.String()
+	return fmt.Sprintf("%s (%s%s)", i.Addr, triggeredBy, caller)
+}
 
 // Hook is the interface that must be implemented to hook into various
 // parts of Terraform, allowing you to inspect or change behavior at runtime.
@@ -54,8 +74,8 @@ type Hook interface {
 	// PreDiff and PostDiff are called before and after a provider is given
 	// the opportunity to customize the proposed new state to produce the
 	// planned new state.
-	PreDiff(id HookResourceIdentity, dk addrs.DeposedKey, priorState, proposedNewState cty.Value) (HookAction, error)
-	PostDiff(id HookResourceIdentity, dk addrs.DeposedKey, action plans.Action, priorState, plannedNewState cty.Value) (HookAction, error)
+	PreDiff(id HookResourceIdentity, dk addrs.DeposedKey, err error) (HookAction, error)
+	PostDiff(id HookResourceIdentity, dk addrs.DeposedKey, action plans.Action, err error) (HookAction, error)
 
 	// The provisioning hooks signal both the overall start end end of
 	// provisioning for a particular instance and of each of the individual
@@ -109,8 +129,8 @@ type Hook interface {
 
 	// PreListQuery and PostListQuery are called during a query operation before and after
 	// resources are queried from the provider.
-	PreListQuery(id HookResourceIdentity, input_config cty.Value) (HookAction, error)
-	PostListQuery(id HookResourceIdentity, results plans.QueryResults) (HookAction, error)
+	PreListQuery(id HookResourceIdentity, inputConfig cty.Value, configSchema *configschema.Block) (HookAction, error)
+	PostListQuery(id HookResourceIdentity, results plans.QueryResults, identityVersion int64) (HookAction, error)
 
 	// StartAction, ProgressAction, and CompleteAction are called during the
 	// lifecycle of an action invocation.
@@ -140,6 +160,8 @@ type Hook interface {
 	// concurrent writes. Implementations which modify or retain the state after
 	// the call has returned must copy the state.
 	PostStateUpdate(new *states.State) (HookAction, error)
+
+	PolicyResult(addr string, resp policy.EvaluationResponse) (HookAction, error)
 }
 
 // NilHook is a Hook implementation that does nothing. It exists only to
@@ -157,11 +179,11 @@ func (*NilHook) PostApply(id HookResourceIdentity, dk addrs.DeposedKey, newState
 	return HookActionContinue, nil
 }
 
-func (*NilHook) PreDiff(id HookResourceIdentity, dk addrs.DeposedKey, priorState, proposedNewState cty.Value) (HookAction, error) {
+func (*NilHook) PreDiff(id HookResourceIdentity, dk addrs.DeposedKey, err error) (HookAction, error) {
 	return HookActionContinue, nil
 }
 
-func (*NilHook) PostDiff(id HookResourceIdentity, dk addrs.DeposedKey, action plans.Action, priorState, plannedNewState cty.Value) (HookAction, error) {
+func (*NilHook) PostDiff(id HookResourceIdentity, dk addrs.DeposedKey, action plans.Action, err error) (HookAction, error) {
 	return HookActionContinue, nil
 }
 
@@ -224,11 +246,11 @@ func (h *NilHook) PostEphemeralOp(id HookResourceIdentity, action plans.Action, 
 	return HookActionContinue, nil
 }
 
-func (h *NilHook) PreListQuery(id HookResourceIdentity, input_config cty.Value) (HookAction, error) {
+func (h *NilHook) PreListQuery(id HookResourceIdentity, input_config cty.Value, configSchema *configschema.Block) (HookAction, error) {
 	return HookActionContinue, nil
 }
 
-func (h *NilHook) PostListQuery(id HookResourceIdentity, results plans.QueryResults) (HookAction, error) {
+func (h *NilHook) PostListQuery(id HookResourceIdentity, results plans.QueryResults, identityVersion int64) (HookAction, error) {
 	return HookActionContinue, nil
 }
 
@@ -249,5 +271,9 @@ func (*NilHook) Stopping() {
 }
 
 func (*NilHook) PostStateUpdate(new *states.State) (HookAction, error) {
+	return HookActionContinue, nil
+}
+
+func (*NilHook) PolicyResult(addr string, resp policy.EvaluationResponse) (HookAction, error) {
 	return HookActionContinue, nil
 }

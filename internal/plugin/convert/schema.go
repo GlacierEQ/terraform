@@ -1,4 +1,4 @@
-// Copyright (c) HashiCorp, Inc.
+// Copyright IBM Corp. 2014, 2026
 // SPDX-License-Identifier: BUSL-1.1
 
 package convert
@@ -11,30 +11,33 @@ import (
 	"github.com/hashicorp/terraform/internal/configs/configschema"
 	"github.com/hashicorp/terraform/internal/providers"
 	proto "github.com/hashicorp/terraform/internal/tfplugin5"
+	"github.com/zclconf/go-cty/cty"
 )
 
 // ConfigSchemaToProto takes a *configschema.Block and converts it to a
 // proto.Schema_Block for a grpc response.
 func ConfigSchemaToProto(b *configschema.Block) *proto.Schema_Block {
 	block := &proto.Schema_Block{
-		Description:     b.Description,
-		DescriptionKind: protoStringKind(b.DescriptionKind),
-		Deprecated:      b.Deprecated,
+		Description:        b.Description,
+		DescriptionKind:    protoStringKind(b.DescriptionKind),
+		Deprecated:         b.Deprecated,
+		DeprecationMessage: b.DeprecationMessage,
 	}
 
 	for _, name := range sortedKeys(b.Attributes) {
 		a := b.Attributes[name]
 
 		attr := &proto.Schema_Attribute{
-			Name:            name,
-			Description:     a.Description,
-			DescriptionKind: protoStringKind(a.DescriptionKind),
-			Optional:        a.Optional,
-			Computed:        a.Computed,
-			Required:        a.Required,
-			Sensitive:       a.Sensitive,
-			Deprecated:      a.Deprecated,
-			WriteOnly:       a.WriteOnly,
+			Name:               name,
+			Description:        a.Description,
+			DescriptionKind:    protoStringKind(a.DescriptionKind),
+			Optional:           a.Optional,
+			Computed:           a.Computed,
+			Required:           a.Required,
+			Sensitive:          a.Sensitive,
+			Deprecated:         a.Deprecated,
+			DeprecationMessage: a.DeprecationMessage,
+			WriteOnly:          a.WriteOnly,
 		}
 
 		ty, err := json.Marshal(a.Type)
@@ -105,85 +108,49 @@ func ProtoToProviderSchema(s *proto.Schema, id *proto.ResourceIdentitySchema) pr
 	return schema
 }
 
-func ProtoToExecutionOrder(s proto.ActionSchema_Lifecycle_ExecutionOrder) providers.ExecutionOrder {
-	switch s {
-	case proto.ActionSchema_Lifecycle_INVALID:
-		return providers.ExecutionOrderInvalid
-	case proto.ActionSchema_Lifecycle_BEFORE:
-		return providers.ExecutionOrderBefore
-	case proto.ActionSchema_Lifecycle_AFTER:
-		return providers.ExecutionOrderAfter
-	default:
-		panic("Unknown Execution Order, expected Invalid, Before, or After")
-	}
-}
-
-func ExecutionOrderToProto(s providers.ExecutionOrder) proto.ActionSchema_Lifecycle_ExecutionOrder {
-	switch s {
-	case providers.ExecutionOrderInvalid:
-		return proto.ActionSchema_Lifecycle_INVALID
-	case providers.ExecutionOrderBefore:
-		return proto.ActionSchema_Lifecycle_BEFORE
-	case providers.ExecutionOrderAfter:
-		return proto.ActionSchema_Lifecycle_AFTER
-	default:
-		panic("Unknown Execution Order, expected Invalid, Before, or After")
-	}
-}
-
-func ProtoToLinkedResource(lr *proto.ActionSchema_LinkedResource) providers.LinkedResourceSchema {
-	if lr == nil {
-		return providers.LinkedResourceSchema{}
-	}
-
-	return providers.LinkedResourceSchema{
-		TypeName: lr.TypeName,
-	}
-}
-
-func LinkedResourceToProto(lr providers.LinkedResourceSchema) *proto.ActionSchema_LinkedResource {
-	return &proto.ActionSchema_LinkedResource{
-		TypeName: lr.TypeName,
-	}
-}
-
-func ProtoToLinkedResources(lrs []*proto.ActionSchema_LinkedResource) []providers.LinkedResourceSchema {
-	linkedResources := make([]providers.LinkedResourceSchema, len(lrs))
-	for i, lr := range lrs {
-		linkedResources[i] = ProtoToLinkedResource(lr)
-	}
-	return linkedResources
-}
-
-func LinkedResourcesToProto(lrs []providers.LinkedResourceSchema) []*proto.ActionSchema_LinkedResource {
-	linkedResources := make([]*proto.ActionSchema_LinkedResource, len(lrs))
-	for i, lr := range lrs {
-		linkedResources[i] = LinkedResourceToProto(lr)
-	}
-	return linkedResources
-}
-
 func ProtoToActionSchema(s *proto.ActionSchema) providers.ActionSchema {
-	schema := providers.ActionSchema{
+	return providers.ActionSchema{
 		ConfigSchema: ProtoToConfigSchema(s.Schema.Block),
 	}
+}
 
-	switch t := s.Type.(type) {
-	case *proto.ActionSchema_Unlinked_:
-		schema.Unlinked = &providers.UnlinkedAction{}
-	case *proto.ActionSchema_Lifecycle_:
-		schema.Lifecycle = &providers.LifecycleAction{
-			Exectues:       ProtoToExecutionOrder(t.Lifecycle.Executes),
-			LinkedResource: ProtoToLinkedResource(t.Lifecycle.LinkedResource),
+func ProtoToListSchema(s *proto.Schema) providers.Schema {
+	listSchema := ProtoToProviderSchema(s, nil)
+	itemCount := 0
+	// check if the provider has set some attributes/blocks as required.
+	// When yes, then we set minItem = 1, which
+	// validates that the configuration contains a "config" block.
+	for _, attrS := range listSchema.Body.Attributes {
+		if attrS.Required {
+			itemCount = 1
+			break
 		}
-	case *proto.ActionSchema_Linked_:
-		schema.Linked = &providers.LinkedAction{
-			LinkedResources: ProtoToLinkedResources(t.Linked.LinkedResources),
-		}
-	default:
-		panic("Unknown Action Type, expected schema to contain either Unlinked, Liefecycle, or Linked")
 	}
-	return schema
+	for _, block := range listSchema.Body.BlockTypes {
+		if block.MinItems > 0 {
+			itemCount = 1
+			break
+		}
+	}
+	return providers.Schema{
+		Version: s.Version,
+		Body: &configschema.Block{
+			Attributes: map[string]*configschema.Attribute{
+				"data": {
+					Type:     cty.DynamicPseudoType,
+					Computed: true,
+				},
+			},
+			BlockTypes: map[string]*configschema.NestedBlock{
+				"config": {
+					Block:    *listSchema.Body,
+					Nesting:  configschema.NestingSingle,
+					MinItems: itemCount,
+					MaxItems: itemCount,
+				},
+			},
+		},
+	}
 }
 
 // ProtoToConfigSchema takes the GetSchcema_Block from a grpc response and converts it
@@ -193,21 +160,23 @@ func ProtoToConfigSchema(b *proto.Schema_Block) *configschema.Block {
 		Attributes: make(map[string]*configschema.Attribute),
 		BlockTypes: make(map[string]*configschema.NestedBlock),
 
-		Description:     b.Description,
-		DescriptionKind: schemaStringKind(b.DescriptionKind),
-		Deprecated:      b.Deprecated,
+		Description:        b.Description,
+		DescriptionKind:    schemaStringKind(b.DescriptionKind),
+		Deprecated:         b.Deprecated,
+		DeprecationMessage: b.DeprecationMessage,
 	}
 
 	for _, a := range b.Attributes {
 		attr := &configschema.Attribute{
-			Description:     a.Description,
-			DescriptionKind: schemaStringKind(a.DescriptionKind),
-			Required:        a.Required,
-			Optional:        a.Optional,
-			Computed:        a.Computed,
-			Sensitive:       a.Sensitive,
-			Deprecated:      a.Deprecated,
-			WriteOnly:       a.WriteOnly,
+			Description:        a.Description,
+			DescriptionKind:    schemaStringKind(a.DescriptionKind),
+			Required:           a.Required,
+			Optional:           a.Optional,
+			Computed:           a.Computed,
+			Sensitive:          a.Sensitive,
+			Deprecated:         a.Deprecated,
+			DeprecationMessage: a.DeprecationMessage,
+			WriteOnly:          a.WriteOnly,
 		}
 
 		if err := json.Unmarshal(a.Type, &attr.Type); err != nil {

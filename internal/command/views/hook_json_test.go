@@ -1,4 +1,4 @@
-// Copyright (c) HashiCorp, Inc.
+// Copyright IBM Corp. 2014, 2026
 // SPDX-License-Identifier: BUSL-1.1
 
 package views
@@ -6,14 +6,15 @@ package views
 import (
 	"errors"
 	"fmt"
-	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/zclconf/go-cty/cty"
 
 	"github.com/hashicorp/terraform/internal/addrs"
+	"github.com/hashicorp/terraform/internal/configs"
 	"github.com/hashicorp/terraform/internal/plans"
 	"github.com/hashicorp/terraform/internal/terminal"
 	"github.com/hashicorp/terraform/internal/terraform"
@@ -30,11 +31,23 @@ func testJSONHookResourceID(addr addrs.AbsResourceInstance) terraform.HookResour
 	}
 }
 
-func testJSONHookActionID(addr addrs.AbsActionInvocationInstance) terraform.HookActionIdentity {
-	return addrs.AbsActionInvocationInstance{
-		TriggeringResource: addr.TriggeringResource,
-		Action:             addr.Action,
-		TriggerIndex:       addr.TriggerIndex,
+func testJSONLifecycleHook(actionAddr addrs.AbsActionInstance, triggeringResourceAddr addrs.AbsResourceInstance, actionTriggerIndex int, actionsListIndex int) terraform.HookActionIdentity {
+	return terraform.HookActionIdentity{
+		Addr: actionAddr,
+		ActionTrigger: &plans.ResourceActionTrigger{
+			TriggeringResourceAddr:  triggeringResourceAddr,
+			ActionTriggerBlockIndex: actionTriggerIndex,
+			ActionsListIndex:        actionsListIndex,
+			ActionTriggerEvent:      configs.AfterCreate,
+			ActionOnFailure:         configs.ActionOnFailureContinue,
+		},
+	}
+}
+
+func testJSONInvokeHook(actionAddr addrs.AbsActionInstance) terraform.HookActionIdentity {
+	return terraform.HookActionIdentity{
+		Addr:          actionAddr,
+		ActionTrigger: new(plans.InvokeActionTrigger),
 	}
 }
 
@@ -410,110 +423,107 @@ func TestJSONHook_EphemeralOp(t *testing.T) {
 }
 
 func TestJSONHook_EphemeralOp_progress(t *testing.T) {
-	streams, done := terminal.StreamsForTesting(t)
-	hook := newJSONHook(NewJSONView(NewView(streams)))
-	hook.periodicUiTimer = 1 * time.Second
+	syncTest, streams, done := streamableSyncTest(t)
 
-	addr := addrs.Resource{
-		Mode: addrs.ManagedResourceMode,
-		Type: "test_instance",
-		Name: "boop",
-	}.Instance(addrs.NoKey).Absolute(addrs.RootModuleInstance)
+	syncTest(t, func(t *testing.T) {
+		start := time.Now()
+		hook := newJSONHook(NewJSONView(NewView(streams)))
+		hook.periodicUiTimer = 1 * time.Second
+		t.Log(time.Since(start))
 
-	action, err := hook.PreEphemeralOp(testJSONHookResourceID(addr), plans.Open)
-	testHookReturnValues(t, action, err)
+		addr := addrs.Resource{
+			Mode: addrs.ManagedResourceMode,
+			Type: "test_instance",
+			Name: "boop",
+		}.Instance(addrs.NoKey).Absolute(addrs.RootModuleInstance)
 
-	time.Sleep(2005 * time.Millisecond)
+		action, err := hook.PreEphemeralOp(testJSONHookResourceID(addr), plans.Open)
+		testHookReturnValues(t, action, err)
+		time.Sleep(2005 * time.Millisecond)
 
-	action, err = hook.PostEphemeralOp(testJSONHookResourceID(addr), plans.Open, nil)
-	testHookReturnValues(t, action, err)
+		action, err = hook.PostEphemeralOp(testJSONHookResourceID(addr), plans.Open, nil)
+		testHookReturnValues(t, action, err)
 
-	want := []map[string]interface{}{
-		{
-			"@level":   "info",
-			"@message": "test_instance.boop: Opening...",
-			"@module":  "terraform.ui",
-			"type":     "ephemeral_op_start",
-			"hook": map[string]interface{}{
-				"action": string("open"),
-				"resource": map[string]interface{}{
-					"addr":             string("test_instance.boop"),
-					"implied_provider": string("test"),
-					"module":           string(""),
-					"resource":         string("test_instance.boop"),
-					"resource_key":     nil,
-					"resource_name":    string("boop"),
-					"resource_type":    string("test_instance"),
+		want := []map[string]interface{}{
+			{
+				"@level":   "info",
+				"@message": "test_instance.boop: Opening...",
+				"@module":  "terraform.ui",
+				"type":     "ephemeral_op_start",
+				"hook": map[string]interface{}{
+					"action": string("open"),
+					"resource": map[string]interface{}{
+						"addr":             string("test_instance.boop"),
+						"implied_provider": string("test"),
+						"module":           string(""),
+						"resource":         string("test_instance.boop"),
+						"resource_key":     nil,
+						"resource_name":    string("boop"),
+						"resource_type":    string("test_instance"),
+					},
 				},
 			},
-		},
-		{
-			"@level":   "info",
-			"@message": "test_instance.boop: Still opening... [1s elapsed]",
-			"@module":  "terraform.ui",
-			"type":     "ephemeral_op_progress",
-			"hook": map[string]interface{}{
-				"action":          string("open"),
-				"elapsed_seconds": float64(1),
-				"resource": map[string]interface{}{
-					"addr":             string("test_instance.boop"),
-					"implied_provider": string("test"),
-					"module":           string(""),
-					"resource":         string("test_instance.boop"),
-					"resource_key":     nil,
-					"resource_name":    string("boop"),
-					"resource_type":    string("test_instance"),
+			{
+				"@level":   "info",
+				"@message": "test_instance.boop: Still opening... [1s elapsed]",
+				"@module":  "terraform.ui",
+				"type":     "ephemeral_op_progress",
+				"hook": map[string]interface{}{
+					"action":          string("open"),
+					"elapsed_seconds": float64(1),
+					"resource": map[string]interface{}{
+						"addr":             string("test_instance.boop"),
+						"implied_provider": string("test"),
+						"module":           string(""),
+						"resource":         string("test_instance.boop"),
+						"resource_key":     nil,
+						"resource_name":    string("boop"),
+						"resource_type":    string("test_instance"),
+					},
 				},
 			},
-		},
-		{
-			"@level":   "info",
-			"@message": "test_instance.boop: Still opening... [2s elapsed]",
-			"@module":  "terraform.ui",
-			"type":     "ephemeral_op_progress",
-			"hook": map[string]interface{}{
-				"action":          string("open"),
-				"elapsed_seconds": float64(2),
-				"resource": map[string]interface{}{
-					"addr":             string("test_instance.boop"),
-					"implied_provider": string("test"),
-					"module":           string(""),
-					"resource":         string("test_instance.boop"),
-					"resource_key":     nil,
-					"resource_name":    string("boop"),
-					"resource_type":    string("test_instance"),
+			{
+				"@level":   "info",
+				"@message": "test_instance.boop: Still opening... [2s elapsed]",
+				"@module":  "terraform.ui",
+				"type":     "ephemeral_op_progress",
+				"hook": map[string]interface{}{
+					"action":          string("open"),
+					"elapsed_seconds": float64(2),
+					"resource": map[string]interface{}{
+						"addr":             string("test_instance.boop"),
+						"implied_provider": string("test"),
+						"module":           string(""),
+						"resource":         string("test_instance.boop"),
+						"resource_key":     nil,
+						"resource_name":    string("boop"),
+						"resource_type":    string("test_instance"),
+					},
 				},
 			},
-		},
-		{
-			"@level":   "info",
-			"@message": "test_instance.boop: Opening complete after 2s",
-			"@module":  "terraform.ui",
-			"type":     "ephemeral_op_complete",
-			"hook": map[string]interface{}{
-				"action":          string("open"),
-				"elapsed_seconds": float64(2),
-				"resource": map[string]interface{}{
-					"addr":             string("test_instance.boop"),
-					"implied_provider": string("test"),
-					"module":           string(""),
-					"resource":         string("test_instance.boop"),
-					"resource_key":     nil,
-					"resource_name":    string("boop"),
-					"resource_type":    string("test_instance"),
+			{
+				"@level":   "info",
+				"@message": "test_instance.boop: Opening complete after 2s",
+				"@module":  "terraform.ui",
+				"type":     "ephemeral_op_complete",
+				"hook": map[string]interface{}{
+					"action":          string("open"),
+					"elapsed_seconds": float64(2),
+					"resource": map[string]interface{}{
+						"addr":             string("test_instance.boop"),
+						"implied_provider": string("test"),
+						"module":           string(""),
+						"resource":         string("test_instance.boop"),
+						"resource_key":     nil,
+						"resource_name":    string("boop"),
+						"resource_type":    string("test_instance"),
+					},
 				},
 			},
-		},
-	}
-
-	stdout := done(t).Stdout()
-
-	// time.Sleep can take longer than declared time
-	// so we only test the first lines we expect to see after sleeping
-	lines := strings.SplitN(stdout, "\n", 4)
-	firstLines := strings.Join(lines[:4], "\n")
-
-	testJSONViewOutputEquals(t, firstLines, want)
+		}
+		stdout := done(t).Stdout()
+		testJSONViewOutputEquals(t, stdout, want)
+	})
 }
 
 func TestJSONHook_EphemeralOp_error(t *testing.T) {
@@ -593,12 +603,6 @@ func TestJSONHook_actions(t *testing.T) {
 		Name: "boop",
 	}.Instance(addrs.NoKey).Absolute(addrs.RootModuleInstance)
 
-	invocationA := addrs.AbsActionInvocationInstance{
-		TriggeringResource: resourceA,
-		Action:             actionA,
-		TriggerIndex:       23,
-	}
-
 	subModule := addrs.RootModuleInstance.Child("childMod", addrs.StringKey("infra"))
 	actionB := addrs.AbsActionInstance{
 		Module: subModule,
@@ -614,33 +618,49 @@ func TestJSONHook_actions(t *testing.T) {
 		Name: "boop",
 	}.Instance(addrs.NoKey).Absolute(subModule)
 
-	invocationB := addrs.AbsActionInvocationInstance{
-		TriggeringResource: resourceB,
-		Action:             actionB,
-		TriggerIndex:       0,
+	actionC := addrs.AbsActionInstance{
+		Module: addrs.RootModuleInstance,
+		Action: addrs.Action{
+			Type: "aws_lambda_invocation",
+			Name: "invoke_me",
+		}.Instance(addrs.IntKey(42)),
 	}
-	action, err := hook.StartAction(testJSONHookActionID(invocationA))
+
+	actionAHookId := testJSONLifecycleHook(actionA, resourceA, 0, 1)
+	actionBHookId := testJSONLifecycleHook(actionB, resourceB, 2, 3)
+	actionCHookId := testJSONInvokeHook(actionC)
+
+	action, err := hook.StartAction(actionAHookId)
 	testHookReturnValues(t, action, err)
 
-	action, err = hook.ProgressAction(testJSONHookActionID(invocationA), "Hello world from the lambda function")
+	action, err = hook.ProgressAction(actionAHookId, "Hello world from the lambda function")
 	testHookReturnValues(t, action, err)
 
-	action, err = hook.StartAction(testJSONHookActionID(invocationB))
+	action, err = hook.StartAction(actionBHookId)
 	testHookReturnValues(t, action, err)
 
-	action, err = hook.ProgressAction(testJSONHookActionID(invocationB), "TASK: [hello]\n ok: [localhost] => (item=Hello world from the ansible playbook]")
+	action, err = hook.ProgressAction(actionBHookId, "TASK: [hello]\n ok: [localhost] => (item=Hello world from the ansible playbook]")
 	testHookReturnValues(t, action, err)
 
-	action, err = hook.CompleteAction(testJSONHookActionID(invocationB), nil)
+	action, err = hook.CompleteAction(actionBHookId, nil)
 	testHookReturnValues(t, action, err)
 
-	action, err = hook.CompleteAction(testJSONHookActionID(invocationA), errors.New("lambda terminated with exit code 1"))
+	action, err = hook.CompleteAction(actionAHookId, errors.New("lambda terminated with exit code 1"))
+	testHookReturnValues(t, action, err)
+
+	action, err = hook.StartAction(actionCHookId)
+	testHookReturnValues(t, action, err)
+
+	action, err = hook.ProgressAction(actionCHookId, "Hello world from the invoked action")
+	testHookReturnValues(t, action, err)
+
+	action, err = hook.CompleteAction(actionCHookId, nil)
 	testHookReturnValues(t, action, err)
 
 	want := []map[string]interface{}{
 		{
 			"@level":   "info",
-			"@message": "test_instance.boop.trigger[23]: Action Started: action.aws_lambda_invocation.notify_slack[42]",
+			"@message": "test_instance.boop.trigger[0]: Action started: action.aws_lambda_invocation.notify_slack[42]",
 			"@module":  "terraform.ui",
 			"type":     "action_start",
 			"hook": map[string]interface{}{
@@ -648,26 +668,31 @@ func TestJSONHook_actions(t *testing.T) {
 					"addr":             "action.aws_lambda_invocation.notify_slack[42]",
 					"module":           "",
 					"implied_provider": "aws",
-					"resource":         "action.aws_lambda_invocation.notify_slack[42]",
-					"resource_key":     float64(42),
-					"resource_name":    "notify_slack",
-					"resource_type":    "aws_lambda_invocation",
+					"action":           "action.aws_lambda_invocation.notify_slack[42]",
+					"action_key":       float64(42),
+					"action_name":      "notify_slack",
+					"action_type":      "aws_lambda_invocation",
 				},
-				"resource": map[string]interface{}{
-					"addr":             "test_instance.boop",
-					"implied_provider": "test",
-					"module":           "",
-					"resource":         "test_instance.boop",
-					"resource_key":     nil,
-					"resource_name":    "boop",
-					"resource_type":    "test_instance",
+				"lifecycle": map[string]interface{}{
+					"actions_index": float64(1),
+					"resource": map[string]interface{}{
+						"addr":             "test_instance.boop",
+						"implied_provider": "test",
+						"module":           "",
+						"resource":         "test_instance.boop",
+						"resource_key":     nil,
+						"resource_name":    "boop",
+						"resource_type":    "test_instance",
+					},
+					"on_failure":    "ActionOnFailureContinue",
+					"trigger_event": "AfterCreate",
+					"trigger_index": float64(0),
 				},
-				"trigger_index": float64(23),
 			},
 		},
 		{
 			"@level":   "info",
-			"@message": "test_instance.boop (23): action.aws_lambda_invocation.notify_slack[42] - Hello world from the lambda function",
+			"@message": "test_instance.boop (0): action.aws_lambda_invocation.notify_slack[42] - Hello world from the lambda function",
 			"@module":  "terraform.ui",
 			"type":     "action_progress",
 			"hook": map[string]interface{}{
@@ -675,27 +700,32 @@ func TestJSONHook_actions(t *testing.T) {
 					"addr":             "action.aws_lambda_invocation.notify_slack[42]",
 					"module":           "",
 					"implied_provider": "aws",
-					"resource":         "action.aws_lambda_invocation.notify_slack[42]",
-					"resource_key":     float64(42),
-					"resource_name":    "notify_slack",
-					"resource_type":    "aws_lambda_invocation",
+					"action":           "action.aws_lambda_invocation.notify_slack[42]",
+					"action_key":       float64(42),
+					"action_name":      "notify_slack",
+					"action_type":      "aws_lambda_invocation",
 				},
 				"message": "Hello world from the lambda function",
-				"resource": map[string]interface{}{
-					"addr":             "test_instance.boop",
-					"implied_provider": "test",
-					"module":           "",
-					"resource":         "test_instance.boop",
-					"resource_key":     nil,
-					"resource_name":    "boop",
-					"resource_type":    "test_instance",
+				"lifecycle": map[string]interface{}{
+					"actions_index": float64(1),
+					"resource": map[string]interface{}{
+						"addr":             "test_instance.boop",
+						"implied_provider": "test",
+						"module":           "",
+						"resource":         "test_instance.boop",
+						"resource_key":     nil,
+						"resource_name":    "boop",
+						"resource_type":    "test_instance",
+					},
+					"on_failure":    "ActionOnFailureContinue",
+					"trigger_event": "AfterCreate",
+					"trigger_index": float64(0),
 				},
-				"trigger_index": float64(23),
 			},
 		},
 		{
 			"@level":   "info",
-			"@message": "module.childMod[\"infra\"].test_instance.boop.trigger[0]: Action Started: module.childMod[\"infra\"].action.ansible_playbook.webserver",
+			"@message": "module.childMod[\"infra\"].test_instance.boop.trigger[2]: Action started: module.childMod[\"infra\"].action.ansible_playbook.webserver",
 			"@module":  "terraform.ui",
 			"type":     "action_start",
 			"hook": map[string]interface{}{
@@ -703,26 +733,31 @@ func TestJSONHook_actions(t *testing.T) {
 					"addr":             "module.childMod[\"infra\"].action.ansible_playbook.webserver",
 					"module":           "module.childMod[\"infra\"]",
 					"implied_provider": "ansible",
-					"resource":         "action.ansible_playbook.webserver",
-					"resource_key":     nil,
-					"resource_name":    "webserver",
-					"resource_type":    "ansible_playbook",
+					"action":           "action.ansible_playbook.webserver",
+					"action_key":       nil,
+					"action_name":      "webserver",
+					"action_type":      "ansible_playbook",
 				},
-				"resource": map[string]interface{}{
-					"addr":             "module.childMod[\"infra\"].test_instance.boop",
-					"implied_provider": "test",
-					"module":           "module.childMod[\"infra\"]",
-					"resource":         "test_instance.boop",
-					"resource_key":     nil,
-					"resource_name":    "boop",
-					"resource_type":    "test_instance",
+				"lifecycle": map[string]interface{}{
+					"actions_index": float64(3),
+					"resource": map[string]interface{}{
+						"addr":             "module.childMod[\"infra\"].test_instance.boop",
+						"implied_provider": "test",
+						"module":           "module.childMod[\"infra\"]",
+						"resource":         "test_instance.boop",
+						"resource_key":     nil,
+						"resource_name":    "boop",
+						"resource_type":    "test_instance",
+					},
+					"on_failure":    "ActionOnFailureContinue",
+					"trigger_event": "AfterCreate",
+					"trigger_index": float64(2),
 				},
-				"trigger_index": float64(0),
 			},
 		},
 		{
 			"@level":   "info",
-			"@message": "module.childMod[\"infra\"].test_instance.boop (0): module.childMod[\"infra\"].action.ansible_playbook.webserver - TASK: [hello]\n ok: [localhost] => (item=Hello world from the ansible playbook]",
+			"@message": "module.childMod[\"infra\"].test_instance.boop (2): module.childMod[\"infra\"].action.ansible_playbook.webserver - TASK: [hello]\n ok: [localhost] => (item=Hello world from the ansible playbook]",
 			"@module":  "terraform.ui",
 			"type":     "action_progress",
 			"hook": map[string]interface{}{
@@ -730,27 +765,32 @@ func TestJSONHook_actions(t *testing.T) {
 					"addr":             "module.childMod[\"infra\"].action.ansible_playbook.webserver",
 					"module":           "module.childMod[\"infra\"]",
 					"implied_provider": "ansible",
-					"resource":         "action.ansible_playbook.webserver",
-					"resource_key":     nil,
-					"resource_name":    "webserver",
-					"resource_type":    "ansible_playbook",
+					"action":           "action.ansible_playbook.webserver",
+					"action_key":       nil,
+					"action_name":      "webserver",
+					"action_type":      "ansible_playbook",
 				},
 				"message": "TASK: [hello]\n ok: [localhost] => (item=Hello world from the ansible playbook]",
-				"resource": map[string]interface{}{
-					"addr":             "module.childMod[\"infra\"].test_instance.boop",
-					"implied_provider": "test",
-					"module":           "module.childMod[\"infra\"]",
-					"resource":         "test_instance.boop",
-					"resource_key":     nil,
-					"resource_name":    "boop",
-					"resource_type":    "test_instance",
+				"lifecycle": map[string]interface{}{
+					"actions_index": float64(3),
+					"resource": map[string]interface{}{
+						"addr":             "module.childMod[\"infra\"].test_instance.boop",
+						"implied_provider": "test",
+						"module":           "module.childMod[\"infra\"]",
+						"resource":         "test_instance.boop",
+						"resource_key":     nil,
+						"resource_name":    "boop",
+						"resource_type":    "test_instance",
+					},
+					"on_failure":    "ActionOnFailureContinue",
+					"trigger_event": "AfterCreate",
+					"trigger_index": float64(2),
 				},
-				"trigger_index": float64(0),
 			},
 		},
 		{
 			"@level":   "info",
-			"@message": "module.childMod[\"infra\"].test_instance.boop (0): Action Complete: module.childMod[\"infra\"].action.ansible_playbook.webserver",
+			"@message": "module.childMod[\"infra\"].test_instance.boop (2): Action complete: module.childMod[\"infra\"].action.ansible_playbook.webserver",
 			"@module":  "terraform.ui",
 			"type":     "action_complete",
 			"hook": map[string]interface{}{
@@ -758,26 +798,31 @@ func TestJSONHook_actions(t *testing.T) {
 					"addr":             "module.childMod[\"infra\"].action.ansible_playbook.webserver",
 					"module":           "module.childMod[\"infra\"]",
 					"implied_provider": "ansible",
-					"resource":         "action.ansible_playbook.webserver",
-					"resource_key":     nil,
-					"resource_name":    "webserver",
-					"resource_type":    "ansible_playbook",
+					"action":           "action.ansible_playbook.webserver",
+					"action_key":       nil,
+					"action_name":      "webserver",
+					"action_type":      "ansible_playbook",
 				},
-				"resource": map[string]interface{}{
-					"addr":             "module.childMod[\"infra\"].test_instance.boop",
-					"implied_provider": "test",
-					"module":           "module.childMod[\"infra\"]",
-					"resource":         "test_instance.boop",
-					"resource_key":     nil,
-					"resource_name":    "boop",
-					"resource_type":    "test_instance",
+				"lifecycle": map[string]interface{}{
+					"actions_index": float64(3),
+					"resource": map[string]interface{}{
+						"addr":             "module.childMod[\"infra\"].test_instance.boop",
+						"implied_provider": "test",
+						"module":           "module.childMod[\"infra\"]",
+						"resource":         "test_instance.boop",
+						"resource_key":     nil,
+						"resource_name":    "boop",
+						"resource_type":    "test_instance",
+					},
+					"on_failure":    "ActionOnFailureContinue",
+					"trigger_event": "AfterCreate",
+					"trigger_index": float64(2),
 				},
-				"trigger_index": float64(0),
 			},
 		},
 		{
 			"@level":   "info",
-			"@message": "test_instance.boop (23): Action Errored: action.aws_lambda_invocation.notify_slack[42] - lambda terminated with exit code 1",
+			"@message": "test_instance.boop (0): Action errored: action.aws_lambda_invocation.notify_slack[42] - lambda terminated with exit code 1",
 			"@module":  "terraform.ui",
 			"type":     "action_errored",
 			"hook": map[string]interface{}{
@@ -785,22 +830,82 @@ func TestJSONHook_actions(t *testing.T) {
 					"addr":             "action.aws_lambda_invocation.notify_slack[42]",
 					"module":           "",
 					"implied_provider": "aws",
-					"resource":         "action.aws_lambda_invocation.notify_slack[42]",
-					"resource_key":     float64(42),
-					"resource_name":    "notify_slack",
-					"resource_type":    "aws_lambda_invocation",
+					"action":           "action.aws_lambda_invocation.notify_slack[42]",
+					"action_key":       float64(42),
+					"action_name":      "notify_slack",
+					"action_type":      "aws_lambda_invocation",
 				},
 				"error": "lambda terminated with exit code 1",
-				"resource": map[string]interface{}{
-					"addr":             "test_instance.boop",
-					"implied_provider": "test",
-					"module":           "",
-					"resource":         "test_instance.boop",
-					"resource_key":     nil,
-					"resource_name":    "boop",
-					"resource_type":    "test_instance",
+				"lifecycle": map[string]interface{}{
+					"actions_index": float64(1),
+					"resource": map[string]interface{}{
+						"addr":             "test_instance.boop",
+						"implied_provider": "test",
+						"module":           "",
+						"resource":         "test_instance.boop",
+						"resource_key":     nil,
+						"resource_name":    "boop",
+						"resource_type":    "test_instance",
+					},
+					"on_failure":    "ActionOnFailureContinue",
+					"trigger_event": "AfterCreate",
+					"trigger_index": float64(0),
 				},
-				"trigger_index": float64(23),
+			},
+		},
+		{
+			"@level":   "info",
+			"@message": "Action started: action.aws_lambda_invocation.invoke_me[42]",
+			"@module":  "terraform.ui",
+			"type":     "action_start",
+			"hook": map[string]interface{}{
+				"action": map[string]interface{}{
+					"addr":             "action.aws_lambda_invocation.invoke_me[42]",
+					"module":           "",
+					"implied_provider": "aws",
+					"action":           "action.aws_lambda_invocation.invoke_me[42]",
+					"action_key":       float64(42),
+					"action_name":      "invoke_me",
+					"action_type":      "aws_lambda_invocation",
+				},
+				"invoke": map[string]interface{}{},
+			},
+		},
+		{
+			"@level":   "info",
+			"@message": "action.aws_lambda_invocation.invoke_me[42] - Hello world from the invoked action",
+			"@module":  "terraform.ui",
+			"type":     "action_progress",
+			"hook": map[string]interface{}{
+				"action": map[string]interface{}{
+					"addr":             "action.aws_lambda_invocation.invoke_me[42]",
+					"module":           "",
+					"implied_provider": "aws",
+					"action":           "action.aws_lambda_invocation.invoke_me[42]",
+					"action_key":       float64(42),
+					"action_name":      "invoke_me",
+					"action_type":      "aws_lambda_invocation",
+				},
+				"message": "Hello world from the invoked action",
+				"invoke":  map[string]interface{}{},
+			},
+		},
+		{
+			"@level":   "info",
+			"@message": "Action complete: action.aws_lambda_invocation.invoke_me[42]",
+			"@module":  "terraform.ui",
+			"type":     "action_complete",
+			"hook": map[string]interface{}{
+				"action": map[string]interface{}{
+					"addr":             "action.aws_lambda_invocation.invoke_me[42]",
+					"module":           "",
+					"implied_provider": "aws",
+					"action":           "action.aws_lambda_invocation.invoke_me[42]",
+					"action_key":       float64(42),
+					"action_name":      "invoke_me",
+					"action_type":      "aws_lambda_invocation",
+				},
+				"invoke": map[string]interface{}{},
 			},
 		},
 	}
@@ -817,4 +922,11 @@ func testHookReturnValues(t *testing.T, action terraform.HookAction, err error) 
 	if action != terraform.HookActionContinue {
 		t.Fatalf("Expected hook to continue, given: %#v", action)
 	}
+}
+
+// streamableSyncTest is a helper to ensure that the long-running streaming goroutines are started outside of the synctest bubble.
+// Otherwise, the sync bubble will be unable to advance time, and the main goroutine will become infinitely paused on any time.Sleep operation.
+func streamableSyncTest(t *testing.T) (func(t *testing.T, f func(*testing.T)), *terminal.Streams, func(*testing.T) *terminal.TestOutput) {
+	streams, done := terminal.StreamsForTesting(t)
+	return synctest.Test, streams, done
 }

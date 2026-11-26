@@ -1,4 +1,4 @@
-// Copyright (c) HashiCorp, Inc.
+// Copyright IBM Corp. 2014, 2026
 // SPDX-License-Identifier: BUSL-1.1
 
 package json
@@ -9,6 +9,7 @@ import (
 
 	"github.com/hashicorp/terraform/internal/addrs"
 	"github.com/hashicorp/terraform/internal/plans"
+	"github.com/hashicorp/terraform/internal/terraform"
 )
 
 type Hook interface {
@@ -355,10 +356,20 @@ func NewRefreshComplete(addr addrs.AbsResourceInstance, idKey, idValue string) H
 
 // ActionStart: triggered by StartAction hook
 type actionStart struct {
+	Action           ActionAddr              `json:"action"`
+	LifecycleTrigger *lifecycleActionTrigger `json:"lifecycle,omitempty"`
+	InvokeTrigger    *invokeActionTrigger    `json:"invoke,omitempty"`
+}
+
+type lifecycleActionTrigger struct {
 	TriggeringResource ResourceAddr `json:"resource"`
 	TriggerIndex       int          `json:"trigger_index"`
-	Action             ActionAddr   `json:"action"`
+	ActionsIndex       int          `json:"actions_index"`
+	TriggerEvent       string       `json:"trigger_event"`
+	OnFailure          string       `json:"on_failure"`
 }
+
+type invokeActionTrigger struct{}
 
 var _ Hook = (*actionStart)(nil)
 
@@ -367,22 +378,40 @@ func (h *actionStart) HookType() MessageType {
 }
 
 func (h *actionStart) String() string {
-	return fmt.Sprintf("%s.trigger[%d]: Action Started: %s", h.TriggeringResource.Addr, h.TriggerIndex, h.Action.Addr)
-}
-
-func NewActionStart(addr addrs.AbsActionInvocationInstance) Hook {
-	return &actionStart{
-		TriggeringResource: newResourceAddr(addr.TriggeringResource),
-		TriggerIndex:       addr.TriggerIndex,
-		Action:             newActionAddr(addr.Action),
+	switch {
+	case h.LifecycleTrigger != nil:
+		return fmt.Sprintf("%s.trigger[%d]: Action started: %s", h.LifecycleTrigger.TriggeringResource.Addr, h.LifecycleTrigger.TriggerIndex, h.Action.Addr)
+	default:
+		return fmt.Sprintf("Action started: %s", h.Action.Addr)
 	}
 }
 
+func NewActionStart(id terraform.HookActionIdentity) Hook {
+	action := &actionStart{
+		Action: newActionAddr(id.Addr),
+	}
+
+	switch trigger := id.ActionTrigger.(type) {
+	case *plans.ResourceActionTrigger:
+		action.LifecycleTrigger = &lifecycleActionTrigger{
+			TriggeringResource: newResourceAddr(trigger.TriggeringResourceAddr),
+			TriggerIndex:       trigger.ActionTriggerBlockIndex,
+			ActionsIndex:       trigger.ActionsListIndex,
+			TriggerEvent:       trigger.ActionTriggerEvent.String(),
+			OnFailure:          trigger.ActionOnFailure.String(),
+		}
+	case *plans.InvokeActionTrigger:
+		action.InvokeTrigger = new(invokeActionTrigger)
+	}
+
+	return action
+}
+
 type actionProgress struct {
-	TriggeringResource ResourceAddr `json:"resource"`
-	TriggerIndex       int          `json:"trigger_index"`
-	Action             ActionAddr   `json:"action"`
-	Message            string       `json:"message"`
+	Action           ActionAddr              `json:"action"`
+	Message          string                  `json:"message"`
+	LifecycleTrigger *lifecycleActionTrigger `json:"lifecycle,omitempty"`
+	InvokeTrigger    *invokeActionTrigger    `json:"invoke,omitempty"`
 }
 
 var _ Hook = (*actionProgress)(nil)
@@ -392,22 +421,40 @@ func (h *actionProgress) HookType() MessageType {
 }
 
 func (h *actionProgress) String() string {
-	return fmt.Sprintf("%s (%d): %s - %s", h.TriggeringResource.Addr, h.TriggerIndex, h.Action.Addr, h.Message)
-}
-
-func NewActionProgress(addr addrs.AbsActionInvocationInstance, message string) Hook {
-	return &actionProgress{
-		TriggeringResource: newResourceAddr(addr.TriggeringResource),
-		TriggerIndex:       addr.TriggerIndex,
-		Action:             newActionAddr(addr.Action),
-		Message:            message,
+	switch {
+	case h.LifecycleTrigger != nil:
+		return fmt.Sprintf("%s (%d): %s - %s", h.LifecycleTrigger.TriggeringResource.Addr, h.LifecycleTrigger.TriggerIndex, h.Action.Addr, h.Message)
+	default:
+		return fmt.Sprintf("%s - %s", h.Action.Addr, h.Message)
 	}
 }
 
+func NewActionProgress(id terraform.HookActionIdentity, message string) Hook {
+	action := &actionProgress{
+		Action:  newActionAddr(id.Addr),
+		Message: message,
+	}
+
+	switch trigger := id.ActionTrigger.(type) {
+	case *plans.ResourceActionTrigger:
+		action.LifecycleTrigger = &lifecycleActionTrigger{
+			TriggeringResource: newResourceAddr(trigger.TriggeringResourceAddr),
+			TriggerIndex:       trigger.ActionTriggerBlockIndex,
+			ActionsIndex:       trigger.ActionsListIndex,
+			TriggerEvent:       trigger.ActionTriggerEvent.String(),
+			OnFailure:          trigger.ActionOnFailure.String(),
+		}
+	case *plans.InvokeActionTrigger:
+		action.InvokeTrigger = new(invokeActionTrigger)
+	}
+
+	return action
+}
+
 type actionComplete struct {
-	TriggeringResource ResourceAddr `json:"resource"`
-	TriggerIndex       int          `json:"trigger_index"`
-	Action             ActionAddr   `json:"action"`
+	Action           ActionAddr              `json:"action"`
+	LifecycleTrigger *lifecycleActionTrigger `json:"lifecycle,omitempty"`
+	InvokeTrigger    *invokeActionTrigger    `json:"invoke,omitempty"`
 }
 
 var _ Hook = (*actionComplete)(nil)
@@ -417,22 +464,40 @@ func (h *actionComplete) HookType() MessageType {
 }
 
 func (h *actionComplete) String() string {
-	return fmt.Sprintf("%s (%d): Action Complete: %s", h.TriggeringResource.Addr, h.TriggerIndex, h.Action.Addr)
-}
-
-func NewActionComplete(addr addrs.AbsActionInvocationInstance) Hook {
-	return &actionComplete{
-		TriggeringResource: newResourceAddr(addr.TriggeringResource),
-		TriggerIndex:       addr.TriggerIndex,
-		Action:             newActionAddr(addr.Action),
+	switch {
+	case h.LifecycleTrigger != nil:
+		return fmt.Sprintf("%s (%d): Action complete: %s", h.LifecycleTrigger.TriggeringResource.Addr, h.LifecycleTrigger.TriggerIndex, h.Action.Addr)
+	default:
+		return fmt.Sprintf("Action complete: %s", h.Action.Addr)
 	}
 }
 
+func NewActionComplete(id terraform.HookActionIdentity) Hook {
+	action := &actionComplete{
+		Action: newActionAddr(id.Addr),
+	}
+
+	switch trigger := id.ActionTrigger.(type) {
+	case *plans.ResourceActionTrigger:
+		action.LifecycleTrigger = &lifecycleActionTrigger{
+			TriggeringResource: newResourceAddr(trigger.TriggeringResourceAddr),
+			TriggerIndex:       trigger.ActionTriggerBlockIndex,
+			ActionsIndex:       trigger.ActionsListIndex,
+			TriggerEvent:       trigger.ActionTriggerEvent.String(),
+			OnFailure:          trigger.ActionOnFailure.String(),
+		}
+	case *plans.InvokeActionTrigger:
+		action.InvokeTrigger = new(invokeActionTrigger)
+	}
+
+	return action
+}
+
 type actionErrored struct {
-	TriggeringResource ResourceAddr `json:"resource"`
-	TriggerIndex       int          `json:"trigger_index"`
-	Action             ActionAddr   `json:"action"`
-	Error              string       `json:"error"`
+	Action           ActionAddr              `json:"action"`
+	Error            string                  `json:"error"`
+	LifecycleTrigger *lifecycleActionTrigger `json:"lifecycle,omitempty"`
+	InvokeTrigger    *invokeActionTrigger    `json:"invoke,omitempty"`
 }
 
 var _ Hook = (*actionErrored)(nil)
@@ -442,16 +507,34 @@ func (h *actionErrored) HookType() MessageType {
 }
 
 func (h *actionErrored) String() string {
-	return fmt.Sprintf("%s (%d): Action Errored: %s - %s", h.TriggeringResource.Addr, h.TriggerIndex, h.Action.Addr, h.Error)
+	switch {
+	case h.LifecycleTrigger != nil:
+		return fmt.Sprintf("%s (%d): Action errored: %s - %s", h.LifecycleTrigger.TriggeringResource.Addr, h.LifecycleTrigger.TriggerIndex, h.Action.Addr, h.Error)
+	default:
+		return fmt.Sprintf("Action errored: %s - %s", h.Action.Addr, h.Error)
+	}
 }
 
-func NewActionErrored(addr addrs.AbsActionInvocationInstance, err error) Hook {
-	return &actionErrored{
-		TriggeringResource: newResourceAddr(addr.TriggeringResource),
-		TriggerIndex:       addr.TriggerIndex,
-		Action:             newActionAddr(addr.Action),
-		Error:              err.Error(),
+func NewActionErrored(id terraform.HookActionIdentity, err error) Hook {
+	action := &actionErrored{
+		Action: newActionAddr(id.Addr),
+		Error:  err.Error(),
 	}
+
+	switch trigger := id.ActionTrigger.(type) {
+	case *plans.ResourceActionTrigger:
+		action.LifecycleTrigger = &lifecycleActionTrigger{
+			TriggeringResource: newResourceAddr(trigger.TriggeringResourceAddr),
+			TriggerIndex:       trigger.ActionTriggerBlockIndex,
+			ActionsIndex:       trigger.ActionsListIndex,
+			TriggerEvent:       trigger.ActionTriggerEvent.String(),
+			OnFailure:          trigger.ActionOnFailure.String(),
+		}
+	case *plans.InvokeActionTrigger:
+		action.InvokeTrigger = new(invokeActionTrigger)
+	}
+
+	return action
 }
 
 // Convert the subset of plans.Action values we expect to receive into a
@@ -466,7 +549,7 @@ func startActionVerb(action plans.Action) string {
 		return "Destroying"
 	case plans.Read:
 		return "Refreshing"
-	case plans.CreateThenDelete, plans.DeleteThenCreate, plans.CreateThenForget:
+	case plans.CreateThenDelete, plans.DeleteThenCreate, plans.ForgetThenCreate, plans.CreateThenForget:
 		// This is not currently possible to reach, as we receive separate
 		// passes for create and delete
 		return "Replacing"
@@ -500,7 +583,7 @@ func progressActionVerb(action plans.Action) string {
 		return "destroying"
 	case plans.Read:
 		return "refreshing"
-	case plans.CreateThenDelete, plans.CreateThenForget, plans.DeleteThenCreate:
+	case plans.CreateThenDelete, plans.CreateThenForget, plans.DeleteThenCreate, plans.ForgetThenCreate:
 		// This is not currently possible to reach, as we receive separate
 		// passes for create and delete
 		return "replacing"
@@ -537,7 +620,7 @@ func actionNoun(action plans.Action) string {
 		return "Destruction"
 	case plans.Read:
 		return "Refresh"
-	case plans.CreateThenDelete, plans.DeleteThenCreate, plans.CreateThenForget:
+	case plans.CreateThenDelete, plans.DeleteThenCreate, plans.ForgetThenCreate, plans.CreateThenForget:
 		// This is not currently possible to reach, as we receive separate
 		// passes for create and delete
 		return "Replacement"

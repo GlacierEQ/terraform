@@ -1,4 +1,4 @@
-// Copyright (c) HashiCorp, Inc.
+// Copyright IBM Corp. 2014, 2026
 // SPDX-License-Identifier: BUSL-1.1
 
 package terraform
@@ -135,6 +135,7 @@ func testBuiltinEvalContext(t *testing.T, op walkOperation, cfg *configs.Config,
 		StateValue:              state.SyncWrapper(),
 		PrevRunStateValue:       state.DeepCopy().SyncWrapper(),
 		RefreshStateValue:       state.DeepCopy().SyncWrapper(),
+		PolicyGraphValue:        newPolicySubgraph(),
 		NamedValuesValue:        valState,
 		ProviderLock:            &sync.Mutex{},
 		ProviderCache:           make(map[string]providers.Interface),

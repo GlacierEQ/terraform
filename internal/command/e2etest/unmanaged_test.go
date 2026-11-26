@@ -1,25 +1,17 @@
-// Copyright (c) HashiCorp, Inc.
+// Copyright IBM Corp. 2014, 2026
 // SPDX-License-Identifier: BUSL-1.1
 
 package e2etest
 
 import (
 	"context"
-	"encoding/json"
-	"io/ioutil"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 
-	"github.com/hashicorp/go-hclog"
-	"github.com/hashicorp/go-plugin"
+	"github.com/hashicorp/terraform/internal/addrs"
 	"github.com/hashicorp/terraform/internal/e2e"
-	"github.com/hashicorp/terraform/internal/grpcwrap"
-	tfplugin5 "github.com/hashicorp/terraform/internal/plugin"
-	tfplugin "github.com/hashicorp/terraform/internal/plugin6"
-	simple5 "github.com/hashicorp/terraform/internal/provider-simple"
-	simple "github.com/hashicorp/terraform/internal/provider-simple-v6"
 	proto5 "github.com/hashicorp/terraform/internal/tfplugin5"
 	proto "github.com/hashicorp/terraform/internal/tfplugin6"
 )
@@ -53,6 +45,8 @@ type providerServer struct {
 	planResourceChangeCalled  bool
 	applyResourceChangeCalled bool
 	listResourceCalled        bool
+	readStateBytesCalled      bool
+	writeStateBytesCalled     bool
 }
 
 func (p *providerServer) PlanResourceChange(ctx context.Context, req *proto.PlanResourceChange_Request) (*proto.PlanResourceChange_Response, error) {
@@ -71,6 +65,22 @@ func (p *providerServer) ApplyResourceChange(ctx context.Context, req *proto.App
 	return p.ProviderServer.ApplyResourceChange(ctx, req)
 }
 
+func (p *providerServer) WriteStateBytes(server proto.Provider_WriteStateBytesServer) error {
+	p.Lock()
+	defer p.Unlock()
+
+	p.writeStateBytesCalled = true
+	return p.ProviderServer.WriteStateBytes(server)
+}
+
+func (p *providerServer) ReadStateBytes(req *proto.ReadStateBytes_Request, server proto.Provider_ReadStateBytesServer) error {
+	p.Lock()
+	defer p.Unlock()
+
+	p.readStateBytesCalled = true
+	return p.ProviderServer.ReadStateBytes(req, server)
+}
+
 func (p *providerServer) ListResource(req *proto.ListResource_Request, res proto.Provider_ListResourceServer) error {
 	p.Lock()
 	defer p.Unlock()
@@ -85,6 +95,7 @@ func (p *providerServer) PlanResourceChangeCalled() bool {
 
 	return p.planResourceChangeCalled
 }
+
 func (p *providerServer) ResetPlanResourceChangeCalled() {
 	p.Lock()
 	defer p.Unlock()
@@ -98,6 +109,7 @@ func (p *providerServer) ApplyResourceChangeCalled() bool {
 
 	return p.applyResourceChangeCalled
 }
+
 func (p *providerServer) ResetApplyResourceChangeCalled() {
 	p.Lock()
 	defer p.Unlock()
@@ -110,6 +122,34 @@ func (p *providerServer) ListResourceCalled() bool {
 	defer p.Unlock()
 
 	return p.listResourceCalled
+}
+
+func (p *providerServer) ReadStateBytesCalled() bool {
+	p.Lock()
+	defer p.Unlock()
+
+	return p.readStateBytesCalled
+}
+
+func (p *providerServer) ResetReadStateBytesCalled() {
+	p.Lock()
+	defer p.Unlock()
+
+	p.readStateBytesCalled = false
+}
+
+func (p *providerServer) WriteStateBytesCalled() bool {
+	p.Lock()
+	defer p.Unlock()
+
+	return p.writeStateBytesCalled
+}
+
+func (p *providerServer) ResetWriteStateBytesCalled() {
+	p.Lock()
+	defer p.Unlock()
+
+	p.writeStateBytesCalled = false
 }
 
 type providerServer5 struct {
@@ -151,6 +191,7 @@ func (p *providerServer5) PlanResourceChangeCalled() bool {
 
 	return p.planResourceChangeCalled
 }
+
 func (p *providerServer5) ResetPlanResourceChangeCalled() {
 	p.Lock()
 	defer p.Unlock()
@@ -164,6 +205,7 @@ func (p *providerServer5) ApplyResourceChangeCalled() bool {
 
 	return p.applyResourceChangeCalled
 }
+
 func (p *providerServer5) ResetApplyResourceChangeCalled() {
 	p.Lock()
 	defer p.Unlock()
@@ -184,55 +226,7 @@ func TestUnmanagedSeparatePlan(t *testing.T) {
 	fixturePath := filepath.Join("testdata", "test-provider")
 	tf := e2e.NewBinary(t, terraformBin, fixturePath)
 
-	reattachCh := make(chan *plugin.ReattachConfig)
-	closeCh := make(chan struct{})
-	provider := &providerServer{
-		ProviderServer: grpcwrap.Provider6(simple.Provider()),
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go plugin.Serve(&plugin.ServeConfig{
-		Logger: hclog.New(&hclog.LoggerOptions{
-			Name:   "plugintest",
-			Level:  hclog.Trace,
-			Output: ioutil.Discard,
-		}),
-		Test: &plugin.ServeTestConfig{
-			Context:          ctx,
-			ReattachConfigCh: reattachCh,
-			CloseCh:          closeCh,
-		},
-		GRPCServer: plugin.DefaultGRPCServer,
-		VersionedPlugins: map[int]plugin.PluginSet{
-			6: {
-				"provider": &tfplugin.GRPCProviderPlugin{
-					GRPCProvider: func() proto.ProviderServer {
-						return provider
-					},
-				},
-			},
-		},
-	})
-	config := <-reattachCh
-	if config == nil {
-		t.Fatalf("no reattach config received")
-	}
-	reattachStr, err := json.Marshal(map[string]reattachConfig{
-		"hashicorp/test": {
-			Protocol:        string(config.Protocol),
-			ProtocolVersion: 6,
-			Pid:             config.Pid,
-			Test:            true,
-			Addr: reattachConfigAddr{
-				Network: config.Addr.Network(),
-				String:  config.Addr.String(),
-			},
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
+	reattachStr, provider := reattachedProviderForTest(t, addrs.NewDefaultProvider("test"), 6)
 	tf.AddEnv("TF_REATTACH_PROVIDERS=" + string(reattachStr))
 
 	//// INIT
@@ -279,8 +273,6 @@ func TestUnmanagedSeparatePlan(t *testing.T) {
 	if !provider.ApplyResourceChangeCalled() {
 		t.Error("ApplyResourceChange (destroy) not called on in-process provider")
 	}
-	cancel()
-	<-closeCh
 }
 
 func TestUnmanagedSeparatePlan_proto5(t *testing.T) {
@@ -289,55 +281,7 @@ func TestUnmanagedSeparatePlan_proto5(t *testing.T) {
 	fixturePath := filepath.Join("testdata", "test-provider")
 	tf := e2e.NewBinary(t, terraformBin, fixturePath)
 
-	reattachCh := make(chan *plugin.ReattachConfig)
-	closeCh := make(chan struct{})
-	provider := &providerServer5{
-		ProviderServer: grpcwrap.Provider(simple5.Provider()),
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go plugin.Serve(&plugin.ServeConfig{
-		Logger: hclog.New(&hclog.LoggerOptions{
-			Name:   "plugintest",
-			Level:  hclog.Trace,
-			Output: ioutil.Discard,
-		}),
-		Test: &plugin.ServeTestConfig{
-			Context:          ctx,
-			ReattachConfigCh: reattachCh,
-			CloseCh:          closeCh,
-		},
-		GRPCServer: plugin.DefaultGRPCServer,
-		VersionedPlugins: map[int]plugin.PluginSet{
-			5: {
-				"provider": &tfplugin5.GRPCProviderPlugin{
-					GRPCProvider: func() proto5.ProviderServer {
-						return provider
-					},
-				},
-			},
-		},
-	})
-	config := <-reattachCh
-	if config == nil {
-		t.Fatalf("no reattach config received")
-	}
-	reattachStr, err := json.Marshal(map[string]reattachConfig{
-		"hashicorp/test": {
-			Protocol:        string(config.Protocol),
-			ProtocolVersion: 5,
-			Pid:             config.Pid,
-			Test:            true,
-			Addr: reattachConfigAddr{
-				Network: config.Addr.Network(),
-				String:  config.Addr.String(),
-			},
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
+	reattachStr, provider := reattachedProviderForTest(t, addrs.NewDefaultProvider("test"), 5) // protocol 5
 	tf.AddEnv("TF_REATTACH_PROVIDERS=" + string(reattachStr))
 
 	//// INIT
@@ -384,6 +328,4 @@ func TestUnmanagedSeparatePlan_proto5(t *testing.T) {
 	if !provider.ApplyResourceChangeCalled() {
 		t.Error("ApplyResourceChange (destroy) not called on in-process provider")
 	}
-	cancel()
-	<-closeCh
 }

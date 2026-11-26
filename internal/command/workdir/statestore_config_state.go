@@ -1,4 +1,4 @@
-// Copyright (c) HashiCorp, Inc.
+// Copyright IBM Corp. 2014, 2026
 // SPDX-License-Identifier: BUSL-1.1
 
 package workdir
@@ -11,21 +11,25 @@ import (
 	version "github.com/hashicorp/go-version"
 	tfaddr "github.com/hashicorp/terraform-registry-address"
 	"github.com/hashicorp/terraform/internal/configs/configschema"
+	"github.com/hashicorp/terraform/internal/getproviders"
 	"github.com/hashicorp/terraform/internal/plans"
 	"github.com/zclconf/go-cty/cty"
 	ctyjson "github.com/zclconf/go-cty/cty/json"
 )
 
-var _ ConfigState = &StateStoreConfigState{}
-var _ DeepCopier[StateStoreConfigState] = &StateStoreConfigState{}
-var _ PlanDataProvider[plans.StateStore] = &StateStoreConfigState{}
+var (
+	_ ConfigState                        = &StateStoreConfigState{}
+	_ DeepCopier[StateStoreConfigState]  = &StateStoreConfigState{}
+	_ PlanDataProvider[plans.StateStore] = &StateStoreConfigState{}
+)
 
 // StateStoreConfigState describes the physical storage format for the state store
 type StateStoreConfigState struct {
-	Type      string               `json:"type"`     // State store type name
-	Provider  *ProviderConfigState `json:"provider"` // Details about the state-storage provider
-	ConfigRaw json.RawMessage      `json:"config"`   // state_store block raw config, barring provider details
-	Hash      uint64               `json:"hash"`     // Hash of portion of configuration from config files
+	Type               string                          `json:"type"`                 // State store type name
+	Provider           *ProviderConfigState            `json:"provider"`             // Details about the state-storage provider
+	ConfigRaw          json.RawMessage                 `json:"config"`               // state_store block raw config, barring provider details
+	Hash               uint64                          `json:"hash"`                 // Hash of the state_store block's configuration, including the nested provider block
+	ProviderSupplyMode getproviders.ProviderSupplyMode `json:"provider_supply_mode"` // How the provider was supplied to Terraform during the init operation that created this config state.
 }
 
 // Empty returns true if there is no active state store.
@@ -37,16 +41,15 @@ func (s *StateStoreConfigState) Empty() bool {
 // important values have been validated, e.g. FQNs. When the config is
 // invalid an error will be returned.
 func (s *StateStoreConfigState) Validate() error {
-
 	// Are any bits of data totally missing?
 	if s.Empty() {
-		return fmt.Errorf("state store is not valid: data is empty")
+		return fmt.Errorf("attempted to encode a malformed backend state file; data is empty")
+	}
+	if s.Type == "" {
+		return fmt.Errorf("attempted to encode a malformed backend state file; state store type is missing")
 	}
 	if s.Provider == nil {
-		return fmt.Errorf("state store is not valid: provider data is missing")
-	}
-	if s.Provider.Version == nil {
-		return fmt.Errorf("state store is not valid: version data is missing")
+		return fmt.Errorf("attempted to encode a malformed backend state file; provider data is missing")
 	}
 	if s.ConfigRaw == nil {
 		return fmt.Errorf("attempted to encode a malformed backend state file; state_store configuration data is missing")
@@ -56,6 +59,18 @@ func (s *StateStoreConfigState) Validate() error {
 	err := s.Provider.Source.Validate()
 	if err != nil {
 		return fmt.Errorf("state store is not valid: %w", err)
+	}
+
+	// Version information is required if the provider isn't builtin or unmanaged by Terraform
+	switch s.ProviderSupplyMode {
+	case getproviders.BuiltIn, getproviders.Reattached, getproviders.DevOverride:
+		// These modes do not require version information
+	case getproviders.ManagedByTerraform:
+		if s.Provider.Version == nil {
+			return fmt.Errorf("state store is not valid: provider version data is missing despite provider %s being managed by Terraform.", s.Provider.Source.ForDisplay())
+		}
+	default:
+		panic(fmt.Sprintf("State store provider %q (%s) has unknown supply mode %q. This is a bug in Terraform and should be reported.", s.Provider.Source.Type, s.Provider.Source.ForDisplay(), s.ProviderSupplyMode))
 	}
 
 	return nil
@@ -100,7 +115,7 @@ func (s *StateStoreConfigState) SetConfig(val cty.Value, schema *configschema.Bl
 // encode the state store-specific configuration settings.
 func (s *StateStoreConfigState) PlanData(storeSchema *configschema.Block, providerSchema *configschema.Block, workspaceName string) (*plans.StateStore, error) {
 	if s == nil {
-		return nil, nil
+		panic("PlanData called on a nil *StateStoreConfigState receiver. This is a bug in Terraform and should be reported.")
 	}
 
 	if err := s.Validate(); err != nil {
@@ -115,7 +130,20 @@ func (s *StateStoreConfigState) PlanData(storeSchema *configschema.Block, provid
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode state_store's nested provider config: %w", err)
 	}
-	return plans.NewStateStore(s.Type, s.Provider.Version, s.Provider.Source, storeConfigVal, storeSchema, providerConfigVal, providerSchema, workspaceName)
+
+	var providerVersion *version.Version
+	switch s.ProviderSupplyMode {
+	case getproviders.BuiltIn, getproviders.Reattached, getproviders.DevOverride:
+		// For built-in providers, reattached providers, and developer overrides, we don't require version information to be present in the state file, so we should be tolerant of it being missing.
+		// In this case we can just use a placeholder version that will never actually be used for anything, but allows us to avoid returning an error when trying to save state store data to a plan file.
+		providerVersion = version.Must(version.NewVersion("0.0.0"))
+	case getproviders.ManagedByTerraform:
+		providerVersion = s.Provider.Version
+	default:
+		panic(fmt.Sprintf("State store provider %q (%s) has unknown supply mode %q. This is a bug in Terraform and should be reported.", s.Provider.Source.Type, s.Provider.Source.ForDisplay(), s.ProviderSupplyMode))
+	}
+
+	return plans.NewStateStore(s.Type, providerVersion, s.Provider.Source, storeConfigVal, storeSchema, providerConfigVal, providerSchema, workspaceName)
 }
 
 func (s *StateStoreConfigState) DeepCopy() *StateStoreConfigState {
@@ -132,9 +160,10 @@ func (s *StateStoreConfigState) DeepCopy() *StateStoreConfigState {
 	}
 
 	ret := &StateStoreConfigState{
-		Type:     s.Type,
-		Provider: provider,
-		Hash:     s.Hash,
+		Type:               s.Type,
+		Provider:           provider,
+		ProviderSupplyMode: s.ProviderSupplyMode,
+		Hash:               s.Hash,
 	}
 
 	if s.ConfigRaw != nil {

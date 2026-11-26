@@ -1,4 +1,4 @@
-// Copyright (c) HashiCorp, Inc.
+// Copyright IBM Corp. 2014, 2026
 // SPDX-License-Identifier: BUSL-1.1
 
 // simple provider a minimal provider implementation for testing
@@ -47,7 +47,9 @@ func Provider() providers.Interface {
 	return simple{
 		schema: providers.GetProviderSchemaResponse{
 			Provider: providers.Schema{
-				Body: nil,
+				Body: &configschema.Block{
+					Description: "This is terraform-provider-simple v5",
+				},
 			},
 			ResourceTypes: map[string]providers.Schema{
 				"simple_resource": simpleResource,
@@ -147,6 +149,10 @@ func (s simple) ReadResource(req providers.ReadResourceRequest) (resp providers.
 	resp.NewState = req.PriorState
 	resp.Identity = req.CurrentIdentity
 	return resp
+}
+
+func (s simple) GenerateResourceConfig(req providers.GenerateResourceConfigRequest) (resp providers.GenerateResourceConfigResponse) {
+	panic("not implemented")
 }
 
 func (s simple) PlanResourceChange(req providers.PlanResourceChangeRequest) (resp providers.PlanResourceChangeResponse) {
@@ -271,6 +277,22 @@ func (s simple) ConfigureStateStore(req providers.ConfigureStateStoreRequest) pr
 	panic("not implemented")
 }
 
+func (s simple) ReadStateBytes(req providers.ReadStateBytesRequest) providers.ReadStateBytesResponse {
+	panic("not implemented")
+}
+
+func (s simple) WriteStateBytes(req providers.WriteStateBytesRequest) providers.WriteStateBytesResponse {
+	panic("not implemented")
+}
+
+func (s simple) LockState(req providers.LockStateRequest) providers.LockStateResponse {
+	panic("not implemented")
+}
+
+func (s simple) UnlockState(req providers.UnlockStateRequest) providers.UnlockStateResponse {
+	panic("not implemented")
+}
+
 func (s simple) GetStates(req providers.GetStatesRequest) providers.GetStatesResponse {
 	// provider-simple uses protocol version 5, which does not include the RPC that maps to this method
 	panic("not implemented")
@@ -291,6 +313,12 @@ func (s simple) InvokeAction(providers.InvokeActionRequest) providers.InvokeActi
 	// Our schema doesn't include any actions, so it should be
 	// impossible to get here.
 	panic("InvokeAction on provider that didn't declare any actions")
+}
+
+func (s simple) ValidateActionConfig(providers.ValidateActionConfigRequest) providers.ValidateActionConfigResponse {
+	// Our schema doesn't include any actions, so it should be
+	// impossible to get here.
+	panic("ValidateActionConfig on provider that didn't declare any actions")
 }
 
 func (s simple) Close() error {

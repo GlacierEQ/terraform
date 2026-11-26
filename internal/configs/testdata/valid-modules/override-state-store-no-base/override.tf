@@ -1,10 +1,14 @@
 terraform {
-  // Note: not valid config - a paired entry in required_providers is usually needed
-  state_store "foo_bar" {
-    provider "foo" {}
+  required_providers {
+    test = {
+      source = "hashicorp/test"
+    }
+  }
+  state_store "test_store" {
+    provider "test" {}
 
-    custom_attr = "foobar"
+    value = "foobar"
   }
 }
 
-provider "foo" {}
+provider "test" {}

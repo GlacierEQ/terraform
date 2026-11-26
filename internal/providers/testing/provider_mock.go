@@ -1,4 +1,4 @@
-// Copyright (c) HashiCorp, Inc.
+// Copyright IBM Corp. 2014, 2026
 // SPDX-License-Identifier: BUSL-1.1
 
 package testing
@@ -15,7 +15,10 @@ import (
 	"github.com/hashicorp/terraform/internal/providers"
 )
 
-var _ providers.Interface = (*MockProvider)(nil)
+var (
+	_ providers.Interface                 = (*MockProvider)(nil)
+	_ providers.StateStoreChunkSizeSetter = (*MockProvider)(nil)
+)
 
 // MockProvider implements providers.Interface but mocks out all the
 // calls for testing purposes.
@@ -94,6 +97,11 @@ type MockProvider struct {
 	ImportResourceStateRequest  providers.ImportResourceStateRequest
 	ImportResourceStateFn       func(providers.ImportResourceStateRequest) providers.ImportResourceStateResponse
 
+	GenerateResourceConfigCalled   bool
+	GenerateResourceConfigResponse *providers.GenerateResourceConfigResponse
+	GenerateResourceConfigRequest  providers.GenerateResourceConfigRequest
+	GenerateResourceConfigFn       func(providers.GenerateResourceConfigRequest) providers.GenerateResourceConfigResponse
+
 	MoveResourceStateCalled   bool
 	MoveResourceStateResponse *providers.MoveResourceStateResponse
 	MoveResourceStateRequest  providers.MoveResourceStateRequest
@@ -141,6 +149,33 @@ type MockProvider struct {
 	ConfigureStateStoreRequest  providers.ConfigureStateStoreRequest
 	ConfigureStateStoreFn       func(providers.ConfigureStateStoreRequest) providers.ConfigureStateStoreResponse
 
+	ReadStateBytesCalled   bool
+	ReadStateBytesRequest  providers.ReadStateBytesRequest
+	ReadStateBytesFn       func(providers.ReadStateBytesRequest) providers.ReadStateBytesResponse
+	ReadStateBytesResponse *providers.ReadStateBytesResponse
+
+	WriteStateBytesCalled   bool
+	WriteStateBytesRequest  providers.WriteStateBytesRequest
+	WriteStateBytesFn       func(providers.WriteStateBytesRequest) providers.WriteStateBytesResponse
+	WriteStateBytesResponse *providers.WriteStateBytesResponse
+
+	// See providers.StateStoreChunkSizeSetter interface
+	SetStateStoreChunkSizeCalled bool
+	SetStateStoreChunkSizeFn     func(string, int)
+
+	LockStateCalled   bool
+	LockStateResponse providers.LockStateResponse
+	LockStateRequest  providers.LockStateRequest
+	LockStateFn       func(providers.LockStateRequest) providers.LockStateResponse
+
+	UnlockStateCalled   bool
+	UnlockStateResponse providers.UnlockStateResponse
+	UnlockStateRequest  providers.UnlockStateRequest
+	UnlockStateFn       func(providers.UnlockStateRequest) providers.UnlockStateResponse
+
+	// MockStates is an internal field that tracks state data stored during a test
+	MockStates MockStateBytes
+
 	GetStatesCalled   bool
 	GetStatesResponse *providers.GetStatesResponse
 	GetStatesRequest  providers.GetStatesRequest
@@ -152,14 +187,19 @@ type MockProvider struct {
 	DeleteStateFn       func(providers.DeleteStateRequest) providers.DeleteStateResponse
 
 	PlanActionCalled   bool
-	PlanActionResponse providers.PlanActionResponse
+	PlanActionResponse *providers.PlanActionResponse
 	PlanActionRequest  providers.PlanActionRequest
 	PlanActionFn       func(providers.PlanActionRequest) providers.PlanActionResponse
 
 	InvokeActionCalled   bool
-	InvokeActionResponse providers.InvokeActionResponse
+	InvokeActionResponse *providers.InvokeActionResponse
 	InvokeActionRequest  providers.InvokeActionRequest
 	InvokeActionFn       func(providers.InvokeActionRequest) providers.InvokeActionResponse
+
+	ValidateActionConfigCalled   bool
+	ValidateActionConfigRequest  providers.ValidateActionConfigRequest
+	ValidateActionConfigResponse *providers.ValidateActionConfigResponse
+	ValidateActionConfigFn       func(providers.ValidateActionConfigRequest) providers.ValidateActionConfigResponse
 
 	CloseCalled bool
 	CloseError  error
@@ -202,7 +242,6 @@ func (p *MockProvider) getResourceIdentitySchemas() providers.GetResourceIdentit
 
 	resp := providers.GetResourceIdentitySchemasResponse{IdentityTypes: make(map[string]providers.IdentitySchema)}
 	if p.GetProviderSchemaResponse != nil {
-
 		for typeName, schema := range p.GetProviderSchemaResponse.ResourceTypes {
 			if schema.Identity != nil {
 				resp.IdentityTypes[typeName] = providers.IdentitySchema{
@@ -211,7 +250,6 @@ func (p *MockProvider) getResourceIdentitySchemas() providers.GetResourceIdentit
 				}
 			}
 		}
-
 	}
 
 	return resp
@@ -292,6 +330,64 @@ func (p *MockProvider) ValidateDataResourceConfig(r providers.ValidateDataResour
 	}
 
 	return resp
+}
+
+func (p *MockProvider) ReadStateBytes(r providers.ReadStateBytesRequest) (resp providers.ReadStateBytesResponse) {
+	p.Lock()
+	defer p.Unlock()
+	p.ReadStateBytesCalled = true
+	p.ReadStateBytesRequest = r
+
+	if p.ReadStateBytesFn != nil {
+		return p.ReadStateBytesFn(r)
+	}
+	if p.ReadStateBytesResponse != nil {
+		return *p.ReadStateBytesResponse
+	}
+
+	return resp
+}
+
+func (p *MockProvider) WriteStateBytes(r providers.WriteStateBytesRequest) (resp providers.WriteStateBytesResponse) {
+	p.Lock()
+	defer p.Unlock()
+	p.WriteStateBytesCalled = true
+	p.WriteStateBytesRequest = r
+
+	if p.WriteStateBytesFn != nil {
+		return p.WriteStateBytesFn(r)
+	}
+	if p.WriteStateBytesResponse != nil {
+		return *p.WriteStateBytesResponse
+	}
+
+	return resp
+}
+
+func (p *MockProvider) LockState(r providers.LockStateRequest) (resp providers.LockStateResponse) {
+	p.Lock()
+	defer p.Unlock()
+	p.LockStateCalled = true
+	p.LockStateRequest = r
+
+	if p.LockStateFn != nil {
+		return p.LockStateFn(r)
+	}
+
+	return p.LockStateResponse
+}
+
+func (p *MockProvider) UnlockState(r providers.UnlockStateRequest) (resp providers.UnlockStateResponse) {
+	p.Lock()
+	defer p.Unlock()
+	p.UnlockStateCalled = true
+	p.UnlockStateRequest = r
+
+	if p.UnlockStateFn != nil {
+		return p.UnlockStateFn(r)
+	}
+
+	return p.UnlockStateResponse
 }
 
 func (p *MockProvider) ValidateEphemeralResourceConfig(r providers.ValidateEphemeralResourceConfigRequest) (resp providers.ValidateEphemeralResourceConfigResponse) {
@@ -394,7 +490,6 @@ func (p *MockProvider) UpgradeResourceState(r providers.UpgradeResourceStateRequ
 		resp.UpgradedState = v
 	case len(r.RawStateJSON) > 0:
 		v, err := ctyjson.Unmarshal(r.RawStateJSON, schemaType)
-
 		if err != nil {
 			resp.Diagnostics = resp.Diagnostics.Append(err)
 			return resp
@@ -433,7 +528,6 @@ func (p *MockProvider) UpgradeResourceIdentity(r providers.UpgradeResourceIdenti
 	identityType := schema.Identity.ImpliedType()
 
 	v, err := ctyjson.Unmarshal(r.RawIdentityJSON, identityType)
-
 	if err != nil {
 		resp.Diagnostics = resp.Diagnostics.Append(err)
 		return resp
@@ -573,6 +667,15 @@ func (p *MockProvider) PlanResourceChange(r providers.PlanResourceChangeRequest)
 		resp.PlannedState = r.ProposedNewState
 		resp.PlannedPrivate = r.PriorPrivate
 		return resp
+	}
+
+	// this resource is deferred
+	if r.ProposedNewState.Type().HasAttribute("defer") {
+		if shouldBeDeferred := r.ProposedNewState.GetAttr("defer"); !shouldBeDeferred.IsKnown() || (!shouldBeDeferred.IsNull() && shouldBeDeferred.True()) {
+			resp.Deferred = &providers.Deferred{
+				Reason: providers.DeferredReasonResourceConfigUnknown,
+			}
+		}
 	}
 
 	schema, ok := p.getProviderSchema().ResourceTypes[r.TypeName]
@@ -737,6 +840,20 @@ func (p *MockProvider) ImportResourceState(r providers.ImportResourceStateReques
 	}
 
 	return resp
+}
+
+func (p *MockProvider) GenerateResourceConfig(r providers.GenerateResourceConfigRequest) (resp providers.GenerateResourceConfigResponse) {
+	defer p.beginWrite()()
+
+	if p.GenerateResourceConfigResponse != nil {
+		return *p.GenerateResourceConfigResponse
+	}
+
+	if p.GenerateResourceConfigFn != nil {
+		return p.GenerateResourceConfigFn(r)
+	}
+
+	panic("GenerateResourceConfigFn or GenerateResourceConfigResponse required")
 }
 
 func (p *MockProvider) MoveResourceState(r providers.MoveResourceStateRequest) (resp providers.MoveResourceStateResponse) {
@@ -964,19 +1081,13 @@ func (p *MockProvider) GetStates(r providers.GetStatesRequest) (resp providers.G
 		return resp
 	}
 
-	if p.GetStatesResponse != nil {
-		return *p.GetStatesResponse
-	}
-
 	if p.GetStatesFn != nil {
 		return p.GetStatesFn(r)
 	}
 
-	// If the mock has no further inputs, return an empty list.
-	// The state store should be reporting a minimum of the default workspace usually,
-	// but this should be achieved by querying data storage and identifying the artifact
-	// for that workspace, and reporting that the workspace exists.
-	resp.States = []string{}
+	if p.GetStatesResponse != nil {
+		return *p.GetStatesResponse
+	}
 
 	return resp
 }
@@ -995,15 +1106,13 @@ func (p *MockProvider) DeleteState(r providers.DeleteStateRequest) (resp provide
 		resp.Diagnostics = resp.Diagnostics.Append(fmt.Errorf("ConfigureStateStore not called before DeleteState %q", r.TypeName))
 	}
 
-	if p.DeleteStateResponse != nil {
-		return *p.DeleteStateResponse
-	}
-
 	if p.DeleteStateFn != nil {
 		return p.DeleteStateFn(r)
 	}
 
-	// There's no logic we can include here in the absence of other fields on the mock.
+	if p.DeleteStateResponse != nil {
+		return *p.DeleteStateResponse
+	}
 
 	// If the response contains no diagnostics then the deletion is assumed to be successful.
 	return resp
@@ -1020,10 +1129,14 @@ func (p *MockProvider) PlanAction(r providers.PlanActionRequest) (resp providers
 		return p.PlanActionFn(r)
 	}
 
-	return p.PlanActionResponse
+	if p.PlanActionResponse != nil {
+		return *p.PlanActionResponse
+	}
+
+	return resp
 }
 
-func (p *MockProvider) InvokeAction(r providers.InvokeActionRequest) (resp providers.InvokeActionResponse) {
+func (p *MockProvider) InvokeAction(r providers.InvokeActionRequest) providers.InvokeActionResponse {
 	p.Lock()
 	defer p.Unlock()
 
@@ -1034,7 +1147,25 @@ func (p *MockProvider) InvokeAction(r providers.InvokeActionRequest) (resp provi
 		return p.InvokeActionFn(r)
 	}
 
-	return p.InvokeActionResponse
+	if p.InvokeActionResponse != nil {
+		return *p.InvokeActionResponse
+	}
+
+	events := []providers.InvokeActionEvent{
+		providers.InvokeActionEvent_Progress{
+			Message: "Hello world!",
+		},
+		providers.InvokeActionEvent_Completed{},
+	}
+	return providers.InvokeActionResponse{
+		Events: func(yield func(providers.InvokeActionEvent) bool) {
+			for _, event := range events {
+				if !yield(event) {
+					return
+				}
+			}
+		},
+	}
 }
 
 func (p *MockProvider) Close() error {
@@ -1047,4 +1178,42 @@ func (p *MockProvider) Close() error {
 func (p *MockProvider) beginWrite() func() {
 	p.Lock()
 	return p.Unlock
+}
+
+func (p *MockProvider) ValidateActionConfig(r providers.ValidateActionConfigRequest) (resp providers.ValidateActionConfigResponse) {
+	defer p.beginWrite()()
+
+	p.ValidateActionConfigCalled = true
+	p.ValidateActionConfigRequest = r
+
+	// Marshall the value to replicate behavior by the GRPC protocol
+	actionSchema, ok := p.getProviderSchema().Actions[r.TypeName]
+	if !ok {
+		resp.Diagnostics = resp.Diagnostics.Append(fmt.Errorf("no schema found for %q", r.TypeName))
+		return resp
+	}
+	_, err := msgpack.Marshal(r.Config, actionSchema.ConfigSchema.ImpliedType())
+	if err != nil {
+		resp.Diagnostics = resp.Diagnostics.Append(err)
+		return resp
+	}
+
+	if p.ValidateActionConfigFn != nil {
+		return p.ValidateActionConfigFn(r)
+	}
+
+	if p.ValidateActionConfigResponse != nil {
+		return *p.ValidateActionConfigResponse
+	}
+
+	return resp
+}
+
+func (p *MockProvider) SetStateStoreChunkSize(storeType string, chunkSize int) {
+	p.SetStateStoreChunkSizeCalled = true
+	if p.SetStateStoreChunkSizeFn != nil {
+		p.SetStateStoreChunkSizeFn(storeType, chunkSize)
+	}
+
+	// If there's no function to use above we do nothing
 }

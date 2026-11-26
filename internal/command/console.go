@@ -1,19 +1,22 @@
-// Copyright (c) HashiCorp, Inc.
+// Copyright IBM Corp. 2014, 2026
 // SPDX-License-Identifier: BUSL-1.1
 
 package command
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"os"
 	"strings"
 
-	"github.com/hashicorp/cli"
+	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/hclsyntax"
 
 	"github.com/hashicorp/terraform/internal/addrs"
 	"github.com/hashicorp/terraform/internal/backend/backendrun"
 	"github.com/hashicorp/terraform/internal/command/arguments"
+	"github.com/hashicorp/terraform/internal/command/views"
 	"github.com/hashicorp/terraform/internal/lang"
 	"github.com/hashicorp/terraform/internal/repl"
 	"github.com/hashicorp/terraform/internal/terraform"
@@ -26,55 +29,60 @@ type ConsoleCommand struct {
 	Meta
 }
 
-func (c *ConsoleCommand) Run(args []string) int {
-	args = c.Meta.process(args)
-	var evalFromPlan bool
-	cmdFlags := c.Meta.extendedFlagSet("console")
-	cmdFlags.StringVar(&c.Meta.statePath, "state", DefaultStateFilename, "path")
-	cmdFlags.BoolVar(&evalFromPlan, "plan", false, "evaluate from plan")
-	cmdFlags.Usage = func() { c.Ui.Error(c.Help()) }
-	if err := cmdFlags.Parse(args); err != nil {
-		c.Ui.Error(fmt.Sprintf("Error parsing command line flags: %s\n", err.Error()))
-		return 1
-	}
-
-	configPath, err := ModulePath(cmdFlags.Args())
-	if err != nil {
-		c.Ui.Error(err.Error())
-		return 1
-	}
-	configPath = c.Meta.normalizePath(configPath)
-
-	// Check for user-supplied plugin path
-	if c.pluginPath, err = c.loadPluginPath(); err != nil {
-		c.Ui.Error(fmt.Sprintf("Error loading plugin path: %s", err))
-		return 1
-	}
-
+func (c *ConsoleCommand) Run(rawArgs []string) int {
 	var diags tfdiags.Diagnostics
 
-	backendConfig, backendDiags := c.loadBackendConfig(configPath)
-	diags = diags.Append(backendDiags)
+	// Parse and apply global view arguments
+	common, rawArgs := arguments.ParseView(rawArgs)
+	c.View.Configure(common)
+
+	// Process command-specific arguments.
+	parsedArgs, parsedArgsDiags := arguments.ParseConsole(rawArgs)
+	diags = diags.Append(parsedArgsDiags)
+
+	// Prepare the view
+	view := views.NewConsole(parsedArgs.ViewType, c.View)
+
+	// Now the view is ready, process any error diagnostics from parsing arguments.
 	if diags.HasErrors() {
-		c.showDiagnostics(diags)
+		view.Diagnostics(diags)
+		return 1
+	}
+
+	// Copy parsed flags back to Meta
+	c.Meta.overrideStatePath = parsedArgs.StatePath
+	c.Meta.input = parsedArgs.InputEnabled
+	c.Meta.compactWarnings = parsedArgs.CompactWarnings
+	c.Meta.targetFlags = parsedArgs.TargetFlags
+
+	if diags.HasErrors() {
+		view.Diagnostics(diags)
+		return 1
+	}
+
+	configPath := c.Meta.normalizePath(parsedArgs.ConfigPath)
+
+	// Check for user-supplied plugin path
+	var err error
+	if c.pluginPath, err = c.loadPluginPath(); err != nil {
+		diags = diags.Append(fmt.Errorf("Error loading plugin path: %w", err))
+		view.Diagnostics(diags)
 		return 1
 	}
 
 	// Load the backend
-	b, backendDiags := c.Backend(&BackendOpts{
-		BackendConfig: backendConfig,
-	})
+	b, backendDiags := c.backend(configPath, parsedArgs.ViewType)
 	diags = diags.Append(backendDiags)
 	if backendDiags.HasErrors() {
-		c.showDiagnostics(diags)
+		view.Diagnostics(diags)
 		return 1
 	}
 
 	// We require a local backend
 	local, ok := b.(backendrun.Local)
 	if !ok {
-		c.showDiagnostics(diags) // in case of any warnings in here
-		c.Ui.Error(ErrUnsupportedLocalOp)
+		diags = diags.Append(errUnsupportedLocalOpDiag)
+		view.Diagnostics(diags)
 		return 1
 	}
 
@@ -82,31 +90,35 @@ func (c *ConsoleCommand) Run(args []string) int {
 	c.ignoreRemoteVersionConflict(b)
 
 	// Build the operation
-	opReq := c.Operation(b, arguments.ViewHuman)
+	opReq := c.Operation(b, parsedArgs.ViewType)
 	opReq.ConfigDir = configPath
 	opReq.ConfigLoader, err = c.initConfigLoader()
 	opReq.AllowUnsetVariables = true // we'll just evaluate them as unknown
 	if err != nil {
 		diags = diags.Append(err)
-		c.showDiagnostics(diags)
+		view.Diagnostics(diags)
 		return 1
 	}
 
 	{
-		var moreDiags tfdiags.Diagnostics
-		opReq.Variables, moreDiags = c.collectVariableValues()
-		diags = diags.Append(moreDiags)
-		if moreDiags.HasErrors() {
-			c.showDiagnostics(diags)
+		// Collect variable value and add them to the operation request
+		var varDiags tfdiags.Diagnostics
+		opReq.Variables, varDiags = parsedArgs.Vars.CollectValues(func(filename string, src []byte) {
+			opReq.ConfigLoader.Parser().ForceFileSource(filename, src)
+		})
+		diags = diags.Append(varDiags)
+		if varDiags.HasErrors() {
+			view.Diagnostics(diags)
 			return 1
 		}
 	}
 
 	// Get the context
-	lr, _, ctxDiags := local.LocalRun(opReq)
+	lr, _, ctxDiags := local.LocalRun(context.Background(), opReq)
+
 	diags = diags.Append(ctxDiags)
 	if ctxDiags.HasErrors() {
-		c.showDiagnostics(diags)
+		view.Diagnostics(diags)
 		return 1
 	}
 
@@ -114,20 +126,40 @@ func (c *ConsoleCommand) Run(args []string) int {
 	defer func() {
 		diags := opReq.StateLocker.Unlock()
 		if diags.HasErrors() {
-			c.showDiagnostics(diags)
+			view.Diagnostics(diags)
 		}
 	}()
 
-	// Set up the UI so we can output directly to stdout
-	ui := &cli.BasicUi{
-		Writer:      os.Stdout,
-		ErrorWriter: os.Stderr,
+	var scope *lang.Scope
+
+	// By default, we will use the root module scope for evaluating expressions.
+	moduleAddr := addrs.RootModuleInstance
+
+	// If an alternative scope has been provided by the user, parse and use that
+	if parsedArgs.Scope != "" {
+		traversalSrc := []byte(parsedArgs.Scope)
+		traversal, travDiags := hclsyntax.ParseTraversalAbs(traversalSrc, "<module scope address>", hcl.Pos{Line: 1, Column: 1})
+		diags = diags.Append(travDiags)
+		if diags.HasErrors() {
+			c.registerSynthConfigSource("<module scope address>", traversalSrc) // so we can include a source snippet
+			view.Diagnostics(diags)
+			return 1
+		}
+
+		scopeModuleAddr, addrDiags := addrs.ParseModuleInstance(traversal)
+		diags = diags.Append(addrDiags)
+		if diags.HasErrors() {
+			c.registerSynthConfigSource("<module scope address>", traversalSrc) // so we can include a source snippet
+			view.Diagnostics(diags)
+			return 1
+		}
+
+		moduleAddr = scopeModuleAddr
 	}
 
-	var scope *lang.Scope
-	if evalFromPlan {
+	if parsedArgs.EvalFromPlan {
 		var planDiags tfdiags.Diagnostics
-		_, scope, planDiags = lr.Core.PlanAndEval(lr.Config, lr.InputState, lr.PlanOpts)
+		_, scope, planDiags = lr.Core.PlanAndEval(lr.Config, lr.InputState, lr.PlanOpts, moduleAddr)
 		diags = diags.Append(planDiags)
 	} else {
 		evalOpts := &terraform.EvalOpts{}
@@ -142,13 +174,13 @@ func (c *ConsoleCommand) Run(args []string) int {
 		// derived values (input variables, local values, output values)
 		// that are not stored in the persistent state.
 		var scopeDiags tfdiags.Diagnostics
-		scope, scopeDiags = lr.Core.Eval(lr.Config, lr.InputState, addrs.RootModuleInstance, evalOpts)
+		scope, scopeDiags = lr.Core.Eval(lr.Config, lr.InputState, moduleAddr, evalOpts)
 		diags = diags.Append(scopeDiags)
 	}
 	if scope == nil {
 		// scope is nil if there are errors so bad that we can't even build a scope.
 		// Otherwise, we'll try to eval anyway.
-		c.showDiagnostics(diags)
+		view.Diagnostics(diags)
 		return 1
 	}
 
@@ -164,11 +196,11 @@ func (c *ConsoleCommand) Run(args []string) int {
 		// appear after everything else, to increase the chances that the
 		// user will notice it before they become confused by an incomplete
 		// expression result.
-		c.showDiagnostics(diags)
+		view.Diagnostics(diags)
 		diags = nil
 		diags = diags.Append(tfdiags.SimpleWarning("Due to the problems above, some expressions may produce unexpected results."))
 	}
-	c.showDiagnostics(diags)
+	view.Diagnostics(diags)
 	diags = nil
 
 	// IO Loop
@@ -178,20 +210,20 @@ func (c *ConsoleCommand) Run(args []string) int {
 
 	// Determine if stdin is a pipe. If so, we evaluate directly.
 	if c.StdinPiped() {
-		return c.modePiped(session, ui)
+		return c.modePiped(session, view)
 	}
 
-	return c.modeInteractive(session, ui)
+	return c.modeInteractive(session, view)
 }
 
-func (c *ConsoleCommand) modePiped(session *repl.Session, ui cli.Ui) int {
+func (c *ConsoleCommand) modePiped(session *repl.Session, view views.Console) int {
 	var lastResult string
 	scanner := bufio.NewScanner(os.Stdin)
 	for scanner.Scan() {
 		result, exit, diags := session.Handle(strings.TrimSpace(scanner.Text()))
 		if diags.HasErrors() {
 			// In piped mode we'll exit immediately on error.
-			c.showDiagnostics(diags)
+			view.Diagnostics(diags)
 			return 1
 		}
 		if exit {
@@ -203,7 +235,7 @@ func (c *ConsoleCommand) modePiped(session *repl.Session, ui cli.Ui) int {
 	}
 
 	// Output the final result
-	ui.Output(lastResult)
+	view.Output(lastResult)
 
 	return 0
 }
@@ -232,6 +264,16 @@ Options:
                     instead of evaluating against the current state.
                     You can use this to inspect the effects of configuration
                     changes that haven't been applied yet.
+
+  -scope=module     Provide a module instance address which declares the scope to
+                    use when evaluating expressions against the planned or current
+                    state. Defaults to the root module.
+                    
+                    Examples of module instance addresses:
+                        module.child
+                        module.child.module.grandchild
+                        module.child["key"]
+                        module.child[0]
 
   -var 'foo=bar'    Set a variable in the Terraform configuration. This
                     flag can be set multiple times.
